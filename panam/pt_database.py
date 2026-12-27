@@ -49,6 +49,8 @@ MULTIROTOR_FIELDS = ('air_density', 'weight_n', 'airspeed', 'climb_rate')
 
 #: The speed references a sphere or a database may give (``speed_reference``).
 SPEED_REFERENCES = ('air', 'ground')
+#: A source's axes: the database's sphere frame, or the airframe's.
+SOURCE_FRAMES = ('sphere', 'body')
 
 
 def hover_induced_velocity(weight_n, air_density, rotor_count, rotor_radius_m):
@@ -158,7 +160,7 @@ def read_pt_sphere(path):
 
 def measured_pt_sphere(tag, phi_deg, theta_deg, harmonics, level_db, phase_deg, *, radius_m, speed_kt,
                        flight_path_angle_deg, shaft_rate, center_m, rotor_radius_m, air_density, sound_speed_mps,
-                       speed_reference='ground', phase_reference='rotor_azimuth', name=None, state=None):
+                       speed_reference='ground', phase_reference='rotor_azimuth', name=None, state=None, frame='sphere'):
     """A :class:`PTSphere` from measured tones (:func:`panam.rotor_tones.grid_tones`), for :func:`write_pt_database`.
 
     Args:
@@ -171,12 +173,15 @@ def measured_pt_sphere(tag, phi_deg, theta_deg, harmonics, level_db, phase_deg, 
             reference); ignored where the level is -inf.
         radius_m: the sphere radius, m.  speed_kt, flight_path_angle_deg: the condition.
         shaft_rate: rad/s, positive counterclockwise seen from above (the mean over the condition's runs).
-        center_m: the hub in the sphere frame (forward, starboard, up), m.
+        center_m: the hub in the source's frame (forward, starboard, up), m.
         rotor_radius_m, air_density (kg m-3), sound_speed_mps: the rotor and the air of the condition.
         speed_reference: 'ground' or 'air': what speed_kt is.
         phase_reference: 'rotor_azimuth' (the phases are locked to the rotor's measured angle), 'relative' or
             'none'.
         name: the source's label in the database (``source_sphere``).
+        frame: the axes the directions and center_m are in: 'sphere' (the database's sphere frame, which follows the
+            flight) or 'body' (the airframe's: nose, starboard, and down along the airframe, turned by its logged
+            attitude).  A body source is written with ``frame = body``, and NICEOPS turns it by --attitude.
         state: {variable: (value, units, description)} written beside the source: the rotor's own measured state
             (a scalar, or a vector over the sphere frame's xyz).
 
@@ -197,6 +202,8 @@ def measured_pt_sphere(tag, phi_deg, theta_deg, harmonics, level_db, phase_deg, 
         raise ValueError('phase_deg must be finite wherever level_db is')
     if phase_reference not in ('rotor_azimuth', 'relative', 'none'):
         raise ValueError(f"phase_reference must be 'rotor_azimuth', 'relative' or 'none', not {phase_reference!r}")
+    if frame not in SOURCE_FRAMES:
+        raise ValueError(f"frame must be 'sphere' or 'body', not {frame!r}")
     shaft_hz = abs(shaft_rate) / (2.0 * math.pi)
     return PTSphere(
         path=name or tag, name=name or tag, tag=str(tag), phi=phi, theta=theta,
@@ -206,7 +213,7 @@ def measured_pt_sphere(tag, phi_deg, theta_deg, harmonics, level_db, phase_deg, 
         rotor_radius_m=float(rotor_radius_m), tip_speed_mps=abs(float(shaft_rate)) * float(rotor_radius_m),
         air_density=float(air_density), phase_reference_time_s=float('nan'), azimuth_reference='track',
         speed_reference=speed_reference, sound_speed_mps=float(sound_speed_mps),
-        center_m=np.asarray(center_m, dtype=float), floor_db=-np.inf, phase_reference=phase_reference,
+        center_m=np.asarray(center_m, dtype=float), floor_db=-np.inf, phase_reference=phase_reference, frame=frame,
         state=dict(state or {}))
 
 
@@ -236,7 +243,8 @@ def fitted_pt_sphere(tag, phi_deg, theta_deg, directivities, *, degree, shaft_ra
             quiet rather than missing; -inf throughout for an order without one) with the coefficients beside it
             (``incoherent_energy``).  Optional; an order it does not name has none.
         kwargs: as :func:`measured_pt_sphere` (radius_m, speed_kt, flight_path_angle_deg, center_m,
-            rotor_radius_m, air_density, sound_speed_mps, ...).
+            rotor_radius_m, air_density, sound_speed_mps, ...; frame='body' where the fit's directions are in the
+            airframe's axes).
 
     The coefficients are written beside the grid (``directivity_real``, ``directivity_imag``) as the source's
     provenance: the grid is what NICEOPS evaluates.  A direction where the expansion is exactly zero is -inf dB.
@@ -528,6 +536,10 @@ def write_pt_database(spheres, database_filename, *, weight_newtons, sync_groups
             raise ValueError(f'{s.name}: the main rotor ({main}) has tip speed {s.tip_speed_mps} m/s, other '
                              f'conditions {tip_speed} m/s: a helicopter database has one')
     speed_reference = _speed_reference(spheres, speed_reference)
+    for tag in tags:
+        frames = {getattr(by_tag[tag], 'frame', 'sphere') for by_tag in conditions.values()}
+        if len(frames) != 1:
+            raise ValueError(f'source {tag} is in frames {sorted(frames)}: a source keeps its axes at every condition')
     azimuth_references = {s.azimuth_reference for s in spheres}
     if len(azimuth_references) != 1:
         raise ValueError(f'the spheres record azimuth_reference {sorted(azimuth_references)}; they must agree')
@@ -749,7 +761,10 @@ def _write_source(group, sphere, sync_group, speed_ratio=None):
     v = sub.createVariable('center', 'f8', ('xyz',))
     v[:] = sphere.center_m
     v.units = 'm'
-    v.description = 'hub position in the sphere frame: forward, starboard, up'
+    frame = getattr(sphere, 'frame', 'sphere')
+    v.description = f'hub position in the {frame} frame: forward, starboard, up'
+    if frame != 'sphere':               # the default is left unwritten: a database without body axes is unchanged
+        sub.frame = frame
     v = sub.createVariable('shaft_rate', 'f8')
     v[...] = sphere.shaft_rate
     v.units = 'rad s-1'

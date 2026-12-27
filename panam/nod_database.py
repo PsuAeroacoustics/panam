@@ -574,7 +574,8 @@ def _check_tone_sources(database, attributes, names, version, violate):
     T1 every tone a whole shaft order of its source's shaft rate (1e-5 relative); T2 the sources the root lists, in
     every condition, and nothing else; T3 a declared phase_reference, and a phase finite wherever the amplitude is;
     T4 database_version 2 and a band_content of broadband or total, and a tone_phase_across_conditions, where given,
-    of shared or independent; T5 amplitude and phase over (PHI, THETA, tone) on the condition's grid.
+    of shared or independent; T5 amplitude and phase over (PHI, THETA, tone) on the condition's grid; T6 a source's
+    frame, where given, sphere or body, and the same at every condition.
     """
     tags = [t for t in re.split(r'[,\s]+', str(attributes['sources']).strip()) if t]
     if version is None or int(version) != PT_FORMAT_VERSION:
@@ -586,6 +587,7 @@ def _check_tone_sources(database, attributes, names, version, violate):
         violate('T4', None, f"tone_phase_across_conditions {across!r} is not shared or independent")
     if not tags or len(set(tags)) != len(tags):
         violate('T2', None, f"sources {attributes['sources']!r} is empty or lists a source twice")
+    frame_of = {}
     for name in names:
         group = database.groups[name]
         if set(group.groups) != set(tags):
@@ -597,6 +599,11 @@ def _check_tone_sources(database, attributes, names, version, violate):
                 continue
             sub = group.groups[tag]
             where = f'{name}/{tag}'
+            frame = sub.getncattr('frame') if 'frame' in sub.ncattrs() else 'sphere'
+            if frame not in pt.SOURCE_FRAMES:
+                violate('T6', where, f'frame {frame!r} is not one of {pt.SOURCE_FRAMES}')
+            elif frame_of.setdefault(tag, frame) != frame:
+                violate('T6', where, f'frame {frame}, unlike {frame_of[tag]} at another condition')
             if sub.ncattrs() and 'phase_reference' in sub.ncattrs():
                 reference = sub.getncattr('phase_reference')
                 if reference not in PHASE_REFERENCES:

@@ -422,7 +422,14 @@ the coefficients are kept beside it as provenance:
   Pa^2: the mean-square peak pressure, piecewise linear in the polar angle from the down axis
   between `knots_deg`.
 
-NICEOPS reads the grids only.
+NICEOPS reads a phased tone from the coefficients where they are stored, and otherwise from the grid;
+versions before stored directivities read the grid only.
+
+A fit in the airframe's axes (directions from the logged attitude rather than the flight path) is
+passed `frame='body'`, and its sources carry the attribute `frame = "body"`: the grid, the
+coefficients and `center` are then in the airframe's axes, and NICEOPS turns them with the attitude
+given to `--attitude`. Without the attribute a source is in the sphere frame. Versions of NICEOPS
+before `--attitude` ignore it and read such a source as level.
 
 #### Multirotor conditions
 
@@ -508,6 +515,7 @@ A database listing `sources` (format 2) also keeps the T rules:
 24. **T4.** `database_version` is 2, `band_content` is `broadband` or `total`, and
     `tone_phase_across_conditions`, where given, is `shared` or `independent`.
 25. **T5.** `amplitude` and `phase` are over (`PHI`, `THETA`, `tone`), on the condition's grid.
+26. **T6.** A source's `frame`, where given, is `sphere` or `body`, the same at every condition.
 
 C1 then allows `database_version` up to 2.
 
