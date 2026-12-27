@@ -769,6 +769,14 @@ def test_a_body_frame_source_says_so_and_the_default_writes_nothing(tmp_path):
     body = write([source('M1', frame='body'), source('M1', 10.0, frame='body')], 'body.nod')
     level = write([source('M1'), source('M1', 10.0)], 'level.nod')
     assert nd.validate_nod(body) == [] and nd.validate_nod(level) == []
+    # Body axes are format 3, which a NICEOPS that would ignore the attribute refuses; the rest stay at 2.
+    for path, version in ((body, 3), (level, 2)):
+        with Dataset(str(path), 'a') as d:
+            assert int(d['database_version'][...]) == version
+            d['database_version'][:] = 5 - version
+        assert [v for v in nd.validate_nod(path) if 'T4' in str(v)]
+        with Dataset(str(path), 'a') as d:
+            d['database_version'][:] = version
     with Dataset(str(body)) as d:
         for name in ('sphere0', 'sphere1'):
             assert d.groups[name].groups['M1'].frame == 'body'

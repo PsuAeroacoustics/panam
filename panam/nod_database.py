@@ -371,8 +371,9 @@ def validate_nod(path):
         elif not root['same_grid']:
             violate('R1', None, 'same_grid is false')
         version = root.get('database_version')
-        # Format 2 adds pure-tone sources (pt_database); a database without them is format 1 or older.
-        top = PT_FORMAT_VERSION if 'sources' in attributes else DATABASE_FORMAT_VERSION
+        # Format 2 adds pure-tone sources (pt_database), format 3 their body axes; a database without sources is
+        # format 1 or older.
+        top = pt.PT_BODY_FORMAT_VERSION if 'sources' in attributes else DATABASE_FORMAT_VERSION
         if version is not None and (not float(version).is_integer() or not 0 <= version <= top):
             violate('C1', None, f'database_version {version} is not an integer from 0 to {top}')
         for attribute, allowed in (('speed_reference', SPEED_REFERENCES),
@@ -573,13 +574,11 @@ def _check_tone_sources(database, attributes, names, version, violate):
 
     T1 every tone a whole shaft order of its source's shaft rate (1e-5 relative); T2 the sources the root lists, in
     every condition, and nothing else; T3 a declared phase_reference, and a phase finite wherever the amplitude is;
-    T4 database_version 2 and a band_content of broadband or total, and a tone_phase_across_conditions, where given,
-    of shared or independent; T5 amplitude and phase over (PHI, THETA, tone) on the condition's grid; T6 a source's
+    T4 database_version 2, or 3 where and only where a source is in body axes, a band_content of broadband or total,
+    and a tone_phase_across_conditions, where given, of shared or independent; T5 amplitude and phase over (PHI, THETA, tone) on the condition's grid; T6 a source's
     frame, where given, sphere or body, and the same at every condition.
     """
     tags = [t for t in re.split(r'[,\s]+', str(attributes['sources']).strip()) if t]
-    if version is None or int(version) != PT_FORMAT_VERSION:
-        violate('T4', None, f'pure-tone sources need database_version {PT_FORMAT_VERSION}, not {version}')
     if attributes.get('band_content') not in BAND_CONTENTS:
         violate('T4', None, f"band_content {attributes.get('band_content')!r} is not one of {BAND_CONTENTS}")
     across = attributes.get('tone_phase_across_conditions')
@@ -587,6 +586,12 @@ def _check_tone_sources(database, attributes, names, version, violate):
         violate('T4', None, f"tone_phase_across_conditions {across!r} is not shared or independent")
     if not tags or len(set(tags)) != len(tags):
         violate('T2', None, f"sources {attributes['sources']!r} is empty or lists a source twice")
+    in_body = any('frame' in sub.ncattrs() and str(sub.getncattr('frame')) == 'body'
+                  for name in names for sub in database.groups[name].groups.values())
+    needed = pt.PT_BODY_FORMAT_VERSION if in_body else PT_FORMAT_VERSION
+    if version is None or version != needed:
+        violate('T4', None, f"pure-tone sources {'in body axes ' if in_body else ''}need database_version {needed}, "
+                            f'not {version}')
     frame_of = {}
     for name in names:
         group = database.groups[name]
