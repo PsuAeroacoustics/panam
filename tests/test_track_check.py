@@ -241,6 +241,7 @@ def test_ground_microphones_come_from_the_layouts_list(tmp_path):
     positions, reason = na.ground_microphone_positions(test, '230000')
     assert reason is None
     np.testing.assert_allclose(positions, np.array(list(boards.values())), atol=1e-6)
+    np.testing.assert_allclose(na.ground_microphone_positions(test, '230000', {2})[0], [boards[2]], atol=1e-6)
     test.by_run['230000']['mic_loc_file'] = 'missing.csv'
     positions, reason = na.ground_microphone_positions(test, '230000')
     assert positions is None and 'no microphone list' in reason
@@ -280,17 +281,20 @@ def test_the_build_refuses_a_track_below_the_microphones_before_reading_any_audi
 
 
 def test_the_build_can_be_told_to_skip_the_check(tmp_path):
-    """A pass 5 ft over the boards is refused, and built when told to."""
+    """A pass 5 ft over the boards is refused, and built when told to.  So low, the boards hear
+    it from few directions, so the coverage refusal is off here."""
     _archive_with_track(tmp_path, 5.0)
     records, failures = na.build_all('AS350B3', str(tmp_path / 'out0'), root=str(tmp_path), prefetch=False,
                                      board_correction='flat')
     assert records == [] and 'within 5.0 ft' in failures[0]['error']
     manifest = tmp_path / 'manifest.csv'
     records, failures = na.build_all('AS350B3', str(tmp_path / 'out'), root=str(tmp_path), prefetch=False,
-                                     board_correction='flat', track_check=False, manifest_path=str(manifest))
+                                     board_correction='flat', track_check=False, manifest_path=str(manifest),
+                                     max_undersampled_share=None)
     assert failures == [] and records[0]['track_flags'] == 'not checked'
     records, failures = na.build_all('AS350B3', str(tmp_path / 'out2'), root=str(tmp_path), prefetch=False,
-                                     board_correction='flat', min_height_above_array_ft=None)
+                                     board_correction='flat', min_height_above_array_ft=None,
+                                     max_undersampled_share=None)
     assert failures == [] and records[0]['min_height_above_array_ft'] == pytest.approx(5.0)
 
 

@@ -76,6 +76,7 @@ from panam import local_paths
 from panam import provenance
 from panam import refracted_rays
 from panam import sphere_statistics
+from panam.gridding import undersampled_share
 
 #: Name under which :mod:`local_paths` finds the dataset root.
 DATA_ROOT_NAME = 'noise_abatement_2017'
@@ -526,10 +527,19 @@ def _close_short_gaps(ok, time, max_gap_s):
     return ok
 
 
+#: A sphere is refused when more than this share of the window that sets a pass's exposure
+#: (|phi| to 60 deg, theta 30 to 150 deg) lies more than 30 deg from every sample: too much of
+#: it is then extrapolation.  Of 584 spheres of five aircraft 93 percent have none.  Four built
+#: from a run-in far short of the array were 3 to 5.5 dB rms off a repeat of their condition,
+#: and 1 to 2 dB from a stretch over it.
+MAX_UNDERSAMPLED_SHARE = 0.25
+
+
 def steady_window(track, speed_tolerance_knots=4.0, fpa_tolerance_deg=2.0,
                   roll_tolerance_deg=5.0, turn_rate_tolerance_deg_s=1.5,
-                  max_array_range=None, min_duration_s=8.0, max_gap_s=2.0):
-    """Longest contiguous stretch of steady flight in ``track``.
+                  max_array_range=None, min_duration_s=8.0, max_gap_s=2.0, undersampled=None,
+                  max_undersampled_share=MAX_UNDERSAMPLED_SHARE):
+    """Longest contiguous stretch of steady flight in ``track`` that the array hears from below.
 
     Returns ``(index_start, index_stop)`` as a half-open slice.  Steadiness is
     judged against the median condition over the half of the record closest to
@@ -559,6 +569,15 @@ def steady_window(track, speed_tolerance_knots=4.0, fpa_tolerance_deg=2.0,
     ``depropagate_hemisphere(max_range=)`` does it per emission point and
     microphone; this is the blunter instrument, off by default because it
     also throws away whole runs and, on a steep descent, selects the flare.
+
+    ``undersampled``, when given, is called with a stretch's ``(index_start, index_stop)`` and
+    returns the share (0 to 1) of the sphere's window that matters it leaves unsampled
+    (:func:`window_undersampled_share`).  A run has often two or more steady stretches of at
+    least ``min_duration_s``, and the longest may be the run-in, 6,000 to 12,000 ft out, whose
+    sphere is then extrapolated from a few shallow directions ahead.  So the longest stretch is
+    taken while it leaves at most ``max_undersampled_share`` unsampled; else the longest that
+    does; and only when none does, the one that leaves least.  Without ``undersampled`` the
+    longest is taken wherever it lies.
     """
     speed = track['ground_speed_knots']
     fpa = track['fpa_deg']
@@ -587,21 +606,63 @@ def steady_window(track, speed_tolerance_knots=4.0, fpa_tolerance_deg=2.0,
     if not np.any(ok):
         raise ValueError('No steady flight segment found')
 
-    # Longest run of True; argmax takes the first of equally long ones.
+    # Longest run of True first; a stable sort keeps the first of equally long ones first.
     starts, stops = _true_runs(ok)
-    longest = int(np.argmax(stops - starts))
-    best_start, best_stop = int(starts[longest]), int(stops[longest])
+    order = np.argsort(starts - stops, kind='stable')
+    stretches = [(int(starts[i]), int(stops[i])) for i in order]
 
-    duration = track['time'][best_stop - 1] - track['time'][best_start]
-    if duration < min_duration_s:
+    def duration(stretch):
+        return track['time'][stretch[1] - 1] - track['time'][stretch[0]]
+
+    if duration(stretches[0]) < min_duration_s:
         raise ValueError('Steady segment is only {:.1f} s long (need {:.1f} s)'
-                         .format(duration, min_duration_s))
-    return best_start, best_stop
+                         .format(duration(stretches[0]), min_duration_s))
+    if undersampled is None:
+        return stretches[0]
+    shares = []
+    for stretch in stretches:
+        if duration(stretch) < min_duration_s:
+            continue
+        share = float(undersampled(*stretch))
+        if share <= float(max_undersampled_share):
+            return stretch
+        shares.append((share, stretch))
+    return min(shares, key=lambda entry: entry[0])[1]
+
+
+def window_undersampled_share(track, index_start, index_stop, ground_mics, *, max_range_ft=2000.0,
+                              min_elevation_deg=2.0, point_stride=10):
+    """Share (0 to 1) of the sphere's window that matters with no emission direction near it.
+
+    From the geometry alone, before any audio: every ``point_stride``-th sample of the window
+    to every ground board (``ground_mics``, (n, 3), ft, in the track frame) along a straight
+    line, kept within ``max_range_ft`` and at least ``min_elevation_deg`` below the horizon, is
+    a sample; the share is :func:`gridding.undersampled_share` of them, the azimuth measured
+    from the ground velocity.  1.0 when no pair is left.
+    """
+    window = slice(int(index_start), int(index_stop), max(1, int(point_stride)))
+    source = np.column_stack([np.asarray(track[c], dtype=float)[window] for c in ('x', 'y', 'z')])
+    vx, vy = (np.asarray(track[c], dtype=float)[window] for c in ('vx', 'vy'))
+    line = np.asarray(ground_mics, dtype=float).reshape(-1, 3)[None, :, :] - source[:, None, :]
+    distance = np.linalg.norm(line, axis=-1)
+    plan = np.hypot(line[..., 0], line[..., 1])
+    elevation = np.degrees(np.arctan2(-line[..., 2], plan))
+    course = np.arctan2(vy, vx)[:, None]
+    # UMAPR: 180 ahead, 90 starboard, and the track frame's y is to port of x.
+    azimuth = 180.0 + np.degrees(np.arctan2(line[..., 1], line[..., 0]) - course)
+    kept = (distance <= float(max_range_ft)) & (elevation >= float(min_elevation_deg))
+    if not kept.any():
+        return 1.0
+    return undersampled_share(elevation[kept], azimuth[kept])
 
 
 #: The steady-window references :func:`find_steady_window` reports: the run's median over the half
 #: of the record nearest the array (:func:`steady_window`), or the window's own (the fallback).
 STEADY_REFERENCES = ('near half', 'own')
+
+#: The tolerances :func:`find_steady_window` passes on to either search.
+STEADY_TOLERANCES = ('speed_tolerance_knots', 'fpa_tolerance_deg', 'roll_tolerance_deg',
+                     'turn_rate_tolerance_deg_s', 'max_gap_s')
 
 
 def card_path_sign(row):
@@ -682,18 +743,27 @@ def local_steady_window(track, speed_tolerance_knots=4.0, fpa_tolerance_deg=2.0,
 
 
 def find_steady_window(track, *, local_fallback=False, min_duration_s=8.0, max_array_range=None,
-                       path_sign=None):
+                       path_sign=None, undersampled=None, tolerances=None):
     """``(index_start, index_stop, reference)``: :func:`steady_window`'s window, or with
     ``local_fallback`` and none there, :func:`local_steady_window`'s on the card's
     ``path_sign``; ``reference`` is the :data:`STEADY_REFERENCES` entry it was judged
-    against.  The fallback ignores ``max_array_range``, so the two are not combined."""
+    against.  The fallback ignores ``max_array_range``, so the two are not combined.
+    ``undersampled`` is :func:`steady_window`'s, and ``tolerances`` a dict of the tolerances
+    either window search takes (``speed_tolerance_knots``, ``fpa_tolerance_deg``,
+    ``roll_tolerance_deg``, ``turn_rate_tolerance_deg_s``, ``max_gap_s``)."""
+    tolerances = dict(tolerances or {})
+    unknown = set(tolerances) - set(STEADY_TOLERANCES)
+    if unknown:
+        raise ValueError('unknown steady tolerances {}; they are {}'.format(
+            ', '.join(sorted(unknown)), ', '.join(STEADY_TOLERANCES)))
     try:
-        start, stop = steady_window(track, max_array_range=max_array_range, min_duration_s=min_duration_s)
+        start, stop = steady_window(track, max_array_range=max_array_range, min_duration_s=min_duration_s,
+                                    undersampled=undersampled, **tolerances)
         return start, stop, STEADY_REFERENCES[0]
     except ValueError:
         if not local_fallback or max_array_range is not None:
             raise
-    start, stop = local_steady_window(track, min_duration_s=min_duration_s, path_sign=path_sign)
+    start, stop = local_steady_window(track, min_duration_s=min_duration_s, path_sign=path_sign, **tolerances)
     return start, stop, STEADY_REFERENCES[1]
 
 
@@ -801,14 +871,15 @@ def frame_bearing_deg(row, track=None, tolerance_deg=FRAME_BEARING_TOLERANCE_DEG
                      'from, so a compass direction cannot be put into the track frame')
 
 
-def ground_microphone_positions(test, run):
+def ground_microphone_positions(test, run, numbers=None):
     """The run's layout's ground-board microphones in its track frame (ft), from the
     layout's microphone list (the reference list's ``mic_loc_file``).
 
     The list gives each microphone's latitude, longitude and ellipsoidal height in meters;
     the track's z is ellipsoidal height less ``ref_elips_ft`` (alt - z is that constant in
     every track).  Checked on run 285236: microphones 1, 3, 10, 17 and 36 land within
-    0.6 ft in plan and 0.5 ft in height of the X, Y and Z their acoustic files carry.  Returns ``(positions, None)``,
+    0.6 ft in plan and 0.5 ft in height of the X, Y and Z their acoustic files carry.
+    ``numbers`` keeps only those microphones (the list's ``M``).  Returns ``(positions, None)``,
     or ``(None, reason)`` when the list, the reference point or a column is missing.
     """
     row = test.by_run.get(run) or {}
@@ -839,6 +910,8 @@ def ground_microphone_positions(test, run):
             return None, '{} has no Latitude/Longitude/Hgt columns'.format(name)
         for entry in reader:
             if str(entry.get('insttype', '')).strip() not in GROUND_BOARD_INSTRUMENTS:
+                continue
+            if numbers is not None and _float_or_nan(entry.get('M')) not in numbers:
                 continue
             values = [_float_or_nan(entry.get(key)) for key in (lat_key, lon_key, hgt_key)]
             if all(np.isfinite(values)):
@@ -888,12 +961,32 @@ LEVEL_OFF_LOOKAHEAD_S = 3.0
 #: is a level segment).  The sphere is labeled with the window's own condition either way.
 CARD_FPA_FLAG_DEG = 2.0
 
+#: A run is refused when its roll passes this (deg) anywhere in the window.  steady_window
+#: holds roll to 5 deg but closes gaps of up to 2 s, so a brief larger roll stays inside: up to
+#: 7.7 deg in 1,152 windows of seven aircraft.  The other two read 63 and 85 deg (298265,
+#: 298268): no bank, but the noise of a failed tracker, whose heights were wrong too.
+MAX_ROLL_DEG = 15.0
+
+#: A run is refused, or flagged, when its height departs by more than this (ft) from the
+#: median of the other passes flown at its card's flight path angle, in the median over
+#: :data:`SIBLING_X_FT`.  Passes at one angle aim at one point, so their heights agree: of 503
+#: checked, 462 are within 50 ft and all but two within 142 ft.  The two, 505 and 1285 ft off
+#: (298268, 298265), are heard at a third of the distance the tracker gives.
+MAX_SIBLING_HEIGHT_FT = 300.0
+SIBLING_HEIGHT_FLAG_FT = 100.0
+SIBLING_X_FT = (-3000.0, 500.0)
+MIN_SIBLINGS = 3
+
 #: Running mean the acceleration and flight path tests take, s.
 TRACK_CHECK_AVERAGING_S = 1.0
 
 
 class TrackRefused(ValueError):
     """A run whose track fails :func:`check_track`; the message says why."""
+
+
+class SphereUndersampled(ValueError):
+    """A run whose samples leave too much of its sphere to extrapolation; the message says how much."""
 
 
 class TrackCheck:
@@ -940,7 +1033,9 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
                 deceleration_flag_ft_s2=DECELERATION_FLAG_FT_S2,
                 level_off_deceleration_ft_s2=LEVEL_OFF_DECELERATION_FT_S2,
                 level_off_fpa_rise_deg=LEVEL_OFF_FPA_RISE_DEG, level_off_lookahead_s=LEVEL_OFF_LOOKAHEAD_S,
-                card_fpa_flag_deg=CARD_FPA_FLAG_DEG, averaging_s=TRACK_CHECK_AVERAGING_S, motion_flags=True):
+                card_fpa_flag_deg=CARD_FPA_FLAG_DEG, averaging_s=TRACK_CHECK_AVERAGING_S, motion_flags=True,
+                max_roll_deg=MAX_ROLL_DEG, sibling_heights=None, max_sibling_height_ft=MAX_SIBLING_HEIGHT_FT,
+                sibling_height_flag_ft=SIBLING_HEIGHT_FLAG_FT):
     """Sanity of a loaded track (:func:`load_track`) over the window ``[index_start, index_stop)``
     it is to be depropagated from.
 
@@ -961,6 +1056,10 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
       height (the R66's altitude reads about 30 ft low) must shift ``alt`` with ``z``, or
       this refuses it.
     * z is not finite somewhere in the window.
+    * the roll passes ``max_roll_deg`` in the window (not for a hover; None turns it off).
+    * the pass flies more than ``max_sibling_height_ft`` above or below its siblings:
+      ``sibling_heights`` is ``(departure_ft, n)`` from :func:`sibling_height_departure`, None
+      without siblings.  Beyond ``sibling_height_flag_ft`` it is a flag.
 
     Flags (``motion_flags``; off for a hover, whose window is the whole record):
 
@@ -989,7 +1088,7 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
     t = time[window]
     metrics = dict(min_height_above_array_ft=float('nan'), mean_height_above_array_ft=float('nan'),
                    max_altitude_mismatch_ft=float('nan'), min_along_track_acceleration_ft_s2=float('nan'),
-                   plane='frame z = 0')
+                   plane='frame z = 0', max_roll_deg=float('nan'), sibling_height_departure_ft=float('nan'))
     if z.size == 0:
         return TrackCheck(['the window is empty'], [], metrics)
     if not np.all(np.isfinite(z) & np.isfinite(x) & np.isfinite(y)):
@@ -1022,6 +1121,25 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
                                 '{:g}; a caller that corrects z must correct alt by the same amount)'.format(
                                     worst, float(max_altitude_mismatch_ft)))
 
+    if motion_flags and 'roll' in track:
+        roll = np.abs(np.asarray(track['roll'], dtype=float)[window])
+        if np.isfinite(roll).any():
+            metrics['max_roll_deg'] = float(np.nanmax(roll))
+            if max_roll_deg is not None and metrics['max_roll_deg'] > float(max_roll_deg):
+                refusals.append('its roll reaches {:.0f} deg in the window (at most {:g}): a turn, or a noisy '
+                                'track'.format(metrics['max_roll_deg'], float(max_roll_deg)))
+
+    if sibling_heights is not None:
+        departure, siblings = float(sibling_heights[0]), int(sibling_heights[1])
+        metrics['sibling_height_departure_ft'] = departure
+        said = 'it flies {:.0f} ft {} the median of the {} other passes at its card\'s flight path angle'.format(
+            abs(departure), 'above' if departure > 0.0 else 'below', siblings)
+        if max_sibling_height_ft is not None and abs(departure) > float(max_sibling_height_ft):
+            refusals.append('{} (at most {:g} ft): its tracked height is wrong, or it was not flown as '
+                            'carded'.format(said, float(max_sibling_height_ft)))
+        elif sibling_height_flag_ft is not None and abs(departure) > float(sibling_height_flag_ft):
+            flags.append(said)
+
     if motion_flags and 'vx' in track and 'vy' in track and time.size > 2:
         step = float(np.median(np.diff(time)))
         samples = max(1, int(round(float(averaging_s) / step))) if step > 0 else 1
@@ -1051,6 +1169,54 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
     return TrackCheck(refusals, flags, metrics)
 
 
+def _height_profile(track):
+    """A pass's height (ft) at every 250 ft of :data:`SIBLING_X_FT`, NaN where it was not flown."""
+    grid = np.arange(SIBLING_X_FT[0], SIBLING_X_FT[1] + 1.0, 250.0)
+    moving = np.hypot(track['vx'], track['vy']) > 20.0                          # ft/s
+    x, z = np.asarray(track['x'])[moving], np.asarray(track['z'])[moving]
+    if x.size < 2:
+        return np.full(grid.size, np.nan)
+    order = np.argsort(x, kind='stable')
+    return np.interp(grid, x[order], z[order], left=np.nan, right=np.nan)
+
+
+def sibling_height_departure(test, run, track):
+    """``(departure_ft, n)``: how far the pass flies above (+) or below the median height of its
+    ``n`` siblings, or None without at least :data:`MIN_SIBLINGS`.
+
+    Siblings are the other runs of the same card family (its first letter), card flight path
+    angle and layout.  Only descents and climbs with a numeric, nonzero angle have any: they
+    are flown to or from one point, while level passes are flown at heights of their own.  The
+    departure is the signed median over :data:`SIBLING_X_FT` where both are known.  Each
+    sibling's track is read once per dataset object.
+    """
+    def key(row):
+        angle = _float_or_nan(row.get('fpa'))
+        return ((row.get('test_cond') or '').strip()[:1], angle, row.get('layout')), angle
+    own, angle = key(test.by_run.get(run) or {})
+    if not np.isfinite(angle) or angle == 0.0:
+        return None
+    profiles = test.__dict__.setdefault('_height_profiles', {})
+    heights = []
+    for other in test.runs():
+        if other == run or key(test.by_run[other])[0] != own:
+            continue
+        if other not in profiles:
+            try:
+                profiles[other] = _height_profile(test.load_track(other))
+            except (OSError, ValueError, KeyError):
+                profiles[other] = None
+        if profiles[other] is not None and np.isfinite(profiles[other]).any():
+            heights.append(profiles[other])
+    if len(heights) < MIN_SIBLINGS:
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore', RuntimeWarning)                         # columns no sibling reaches
+        departure = _height_profile(track) - np.nanmedian(heights, axis=0)
+    departure = departure[np.isfinite(departure)]
+    return (float(np.median(departure)), len(heights)) if departure.size else None
+
+
 def run_track_check(test, run, track, index_start, index_stop, hover=False, **thresholds):
     """:func:`check_track` for one run of ``test``, with the run's reference-list row
     (``ref_elips_ft``, the card's ``fpa``) and its layout's ground boards
@@ -1064,7 +1230,26 @@ def run_track_check(test, run, track, index_start, index_stop, hover=False, **th
     return check_track(track, index_start, index_stop, ground_mics=mics,
                        ref_elips_ft=_float_or_nan(row.get('ref_elips_ft')),
                        card_fpa_deg=None if hover else _float_or_nan(row.get('fpa')),
-                       motion_flags=not hover, **thresholds)
+                       motion_flags=not hover,
+                       sibling_heights=None if hover else sibling_height_departure(test, run, track),
+                       **thresholds)
+
+
+def run_undersampling(test, run, track, *, max_range_ft=2000.0, min_elevation_deg=2.0, gate_ambient=True):
+    """The ``undersampled`` function of one run for :func:`steady_window`: a stretch's
+    :func:`window_undersampled_share` over the ground boards that recorded the run, and its
+    ambient run too when ``gate_ambient`` (:func:`_usable_mics`); None, with a warning, when
+    their positions cannot be read (the longest stretch is then taken wherever it lies)."""
+    mics, reason = ground_microphone_positions(test, run, set(_usable_mics(test, run, gate_ambient)))
+    if mics is None:
+        logging.warning('Run %s: taking its longest steady stretch, over the array or not: %s', run, reason)
+        return None
+
+    def share(index_start, index_stop):
+        return window_undersampled_share(track, index_start, index_stop, mics,
+                                         max_range_ft=np.inf if max_range_ft is None else max_range_ft,
+                                         min_elevation_deg=min_elevation_deg)
+    return share
 
 
 # --------------------------------------------------------------------------
@@ -1574,9 +1759,12 @@ def _run_atmosphere_or_standard_day(test, run):
         return fa.Atmosphere(**STANDARD_DAY), error
 
 
-def _mics_with_ambient(test, mics, ambient_run):
-    """The microphones of ``mics`` that have a recording in ``ambient_run``."""
-    return [m for m in mics if m in test.acoustic_files.get(ambient_run, {})]
+def _usable_mics(test, run, gate_ambient=True):
+    """The run's ground-board microphones; with ``gate_ambient``, those that recorded its
+    ambient run too, where it has one: the sphere is built from no others."""
+    mics = test.ground_board_mics(run)
+    ambient_run = test.ambient_run(run) if gate_ambient else None
+    return mics if ambient_run is None else [m for m in mics if m in test.acoustic_files.get(ambient_run, {})]
 
 
 def tone_split_paths(output_path):
@@ -1614,6 +1802,7 @@ RECORDED_SETTINGS = (
     'tone_aware', 'remove_doppler', 'point_stride', 'r_ref_ft', 'window_time', 'window_overlap',
     'azi_step', 'elv_step', 'rmax', 'apply_absorption_deprop', 'max_propagation_range_ft',
     'min_steady_duration_s', 'nose_from_heading', 'flip_y_for_geometry', 'track_check',
+    'steady_tolerances', 'max_undersampled_share', 'transient_rise_db',
 )
 
 
@@ -1666,8 +1855,29 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
                  azimuth_reference=None, wind=None, track_check=True,
                  min_height_above_array_ft=MIN_HEIGHT_ABOVE_ARRAY_FT, air_relative_doppler=False,
                  absorption_profile=None, absorption_band_method='center', node_statistics=False,
-                 sphere_frame='level'):
+                 sphere_frame='level', steady_tolerances=None,
+                 max_undersampled_share=MAX_UNDERSAMPLED_SHARE, transient_rise_db=10.0):
     """Depropagate one run into an AAM-style source sphere.
+
+    The window is the longest steady stretch over the array (:func:`steady_window`), judged by
+    the geometry before any audio is read; ``steady_tolerances`` widens or narrows its bands
+    (:func:`find_steady_window`).
+
+    ``max_undersampled_share`` (default :data:`MAX_UNDERSAMPLED_SHARE`) refuses, with
+    :class:`SphereUndersampled`, a sphere whose samples, after the range, elevation and
+    transient tests, leave more than that share of the window that sets a pass's exposure
+    farther than 30 deg from any of them (:func:`gridding.undersampled_share`): its levels
+    there are carried over from other directions.  None, or a hover (heard only near the
+    horizon), builds it whatever the share.  The share is recorded either way
+    (``undersampled_share``), and every sphere carries ``SAMPLE_DISTANCE``, the angle (deg)
+    from each cell to the nearest sample holding its band, from which the database takes its
+    coverage.
+
+    ``transient_rise_db`` (default 10) leaves out samples that stand that far out of their own
+    microphone's line across the spectrum (:func:`gridding.transient_samples`): steps and
+    knocks on a channel, which otherwise grid into isolated loud cells.  None keeps them.
+    ``transient_samples`` counts them, and ``isolated_cells`` the cells of the finished sphere
+    still more than 10 dBA over their neighbors (:func:`sphere_statistics.isolated_cells`).
 
     ``track_check`` (default True) refuses, with :class:`TrackRefused` and the reason, a run
     whose track :func:`check_track` finds impossible over the window: within
@@ -1818,7 +2028,9 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     else:
         index_start, index_stop, steady_reference = find_steady_window(
             track, local_fallback=steady_fallback, min_duration_s=min_steady_duration_s,
-            max_array_range=max_array_range_ft, path_sign=card_path_sign(row))
+            max_array_range=max_array_range_ft, path_sign=card_path_sign(row), tolerances=steady_tolerances,
+            undersampled=run_undersampling(test, run, track, max_range_ft=max_propagation_range_ft,
+                                           min_elevation_deg=min_elevation_deg, gate_ambient=gate_ambient))
     speed_knots, fpa_deg = flight_condition(track, index_start, index_stop)
 
     if azimuth_reference is None:
@@ -1935,7 +2147,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     elif not gate_ambient:
         ambient_source = 'none'
     if ambient_run is not None:
-        mics = _mics_with_ambient(test, mics, ambient_run)
+        mics = _usable_mics(test, run)
         if not mics:
             raise ValueError('Run {}: no microphone has both run and ambient data'.format(run))
 
@@ -2018,15 +2230,28 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
         remove_doppler=remove_doppler,
         tone_aware=tone_aware,
         decompose_tonal=tone_split,
-        return_scattered=samples_path is not None,
+        return_scattered=True,
+        transient_rise_db=transient_rise_db,
         track_nose=nose,
         air_relative_doppler=air_relative_doppler,
         absorption_profile=absorption_profile,
         absorption_band_method=absorption_band_method,
         return_statistics=node_statistics,
     )
+    scattered = hemisphere['scattered']
+    transients = hemisphere['metadata']['transient_samples']
+    if transients:
+        logging.warning('Run %s (card %s): %d samples stand out of their microphones\' lines across the spectrum '
+                        'and are left out', run, row.get('test_cond'), transients)
+    share = undersampled_share(scattered['elv_deg'], scattered['azi_deg'])
+    if max_undersampled_share is not None and not nose_from_heading and share > float(max_undersampled_share):
+        raise SphereUndersampled(
+            'Run {} (card {}) refused: {:.0f}% of the window that sets a pass\'s exposure is more than 30 deg from any '
+            'sample (at most {:.0f}%); the boards hear its steady window, x = {:.0f} to {:.0f} ft, from too few '
+            'directions'.format(
+                run, row.get('test_cond'), 100.0 * share, 100.0 * float(max_undersampled_share),
+                segment['x'][0], segment['x'][-1]))
     if samples_path is not None:
-        scattered = hemisphere['scattered']
         os.makedirs(os.path.dirname(os.path.abspath(samples_path)) or '.', exist_ok=True)
         parts = {key: scattered['third_octave'][key] for key in ('tonal_db', 'broadband_db') if tone_split}
         np.savez(samples_path, azimuth_deg=scattered['azi_deg'], elevation_deg=scattered['elv_deg'],
@@ -2063,6 +2288,8 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
                                   'adaptive ' + ' '.join('{}={}'.format(k, v) for k, v in sorted(
                                       dict(fa.ADAPTIVE_INTERPOLATION, **interpolation).items()))),
                    gaps=(hemisphere.get('interpolation', {}).get('gaps', 0)),
+                   undersampled_share=share, transient_samples=transients,
+                   isolated_cells=sphere_statistics.isolated_cells(hemisphere, phi_deg, theta_deg),
                    rim_range='' if max_rim_range_ft is None else '{:g} ft below {:g} deg'.format(
                        max_rim_range_ft, rim_elevation_deg),
                    board_correction=board_correction if board_correction == 'flat' else
@@ -2104,8 +2331,12 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
             sphere_frame=sphere_frame,
             run_metadata=run_metadata,
             provenance=stamp,
-            extra_variables=(sphere_statistics.node_statistics_variables(hemisphere, phi_deg, theta_deg, field)
-                             if node_statistics else None),
+            extra_variables=dict(
+                sphere_statistics.sample_distance_variable(
+                    hemisphere, phi_deg, theta_deg, field,
+                    pitch_deg=fpa_deg if sphere_frame == 'flight_path' else 0.0),
+                **(sphere_statistics.node_statistics_variables(hemisphere, phi_deg, theta_deg, field)
+                   if node_statistics else {})),
         )
     norah2_output_path = None
     if norah2_directory is not None:
@@ -2367,10 +2598,7 @@ def _plate_table_jobs(test, plans, kwargs):
             if plan['reference'] not in bands_of:
                 bands_of[plan['reference']] = _sphere_grid(legacy_sphere_grid(plan['reference']))[0]
             bands = bands_of[plan['reference']]
-            mics = test.ground_board_mics(run)
-            ambient = test.ambient_run(run) if kwargs.get('gate_ambient', True) else None
-            if ambient is not None:
-                mics = _mics_with_ambient(test, mics, ambient)
+            mics = _usable_mics(test, run, kwargs.get('gate_ambient', True))
             for instrument in sorted({test.instrument_types[m] for m in mics}):
                 key = (instrument, _plate_table_speed(speed), tuple(np.asarray(bands, dtype=float)))
                 jobs.setdefault(key, (instrument, speed, bands, kwargs.get('ground'),
@@ -2690,7 +2918,7 @@ def write_manifest(path, records, failures):
               'min_elevation_deg', 'max_array_range_ft', 'temperature_k',
               'relative_humidity', 'pressure_kpa', 'speed_of_sound_ft_s', 'board_correction',
               'rays', 'interpolation', 'gaps', 'rim_range', 'azimuth_reference', 'steady_reference',
-              'track_flags',
+              'track_flags', 'undersampled_share', 'transient_samples', 'isolated_cells',
               'min_height_above_array_ft', 'gross_weight_lb', 'air_density_kg_m3', 'air_density_source',
               'wind_source', 'wind_units', 'wind_along_track', 'wind_cross_track', 'airspeed_knots',
               *RECORDED_SETTINGS, 'panam_version', 'settings_sha256', 'error']
@@ -2773,7 +3001,8 @@ def read_winds(path):
 
 def check_tracks(aircraft, *, root=None, runs=None, steady_only=True, hovers=False,
                  max_array_range_ft=None, min_steady_duration_s=8.0, track_datum='track',
-                 steady_fallback=False, **thresholds):
+                 steady_fallback=False, steady_tolerances=None, max_propagation_range_ft=2000.0,
+                 min_elevation_deg=2.0, **thresholds):
     """Run :func:`check_track` over one aircraft's tracks without building anything.
 
     A dry pass: every run with a tracking file whose card is steady (:func:`is_steady_flight_card`,
@@ -2802,19 +3031,28 @@ def check_tracks(aircraft, *, root=None, runs=None, steady_only=True, hovers=Fal
         if not os.path.exists(path):
             continue
         record = dict(run=run, condition=condition, status='ok', reasons='', flags='')
+        undersampled = None
         try:
             track = test.load_track(run)
             if hover:
                 index_start, index_stop = 0, int(track['time'].size)
             else:
+                undersampled = run_undersampling(test, run, track, max_range_ft=max_propagation_range_ft,
+                                                 min_elevation_deg=min_elevation_deg)
                 index_start, index_stop, _ = find_steady_window(
                     track, local_fallback=steady_fallback, min_duration_s=min_steady_duration_s,
-                    max_array_range=max_array_range_ft, path_sign=card_path_sign(row))
+                    max_array_range=max_array_range_ft, path_sign=card_path_sign(row), tolerances=steady_tolerances,
+                    undersampled=undersampled)
         except ValueError as error:
             record.update(status='no window', reasons=str(error))
             out.append(record)
             continue
         check = run_track_check(test, run, track, index_start, index_stop, hover=hover, **thresholds)
+        if undersampled is not None:
+            check.metrics['undersampled_share'] = share = undersampled(index_start, index_stop)
+            if share > MAX_UNDERSAMPLED_SHARE:
+                check.refusals.append('no steady stretch passes over enough of the array: {:.0f}% of the window that '
+                                      'sets a pass\'s exposure is more than 30 deg from any sample'.format(100.0 * share))
         record.update(check.metrics)
         record.update(reasons='; '.join(check.refusals), flags='; '.join(check.flags),
                       window_s='{:.1f}-{:.1f}'.format(track['time'][index_start] - track['time'][0],
@@ -2833,7 +3071,7 @@ def write_track_checks(path, records):
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     fields = ['aircraft', 'run', 'condition', 'status', 'window_s', 'min_height_above_array_ft',
               'mean_height_above_array_ft', 'max_altitude_mismatch_ft', 'min_along_track_acceleration_ft_s2',
-              'plane', 'reasons', 'flags']
+              'max_roll_deg', 'sibling_height_departure_ft', 'undersampled_share', 'plane', 'reasons', 'flags']
     with open(path, 'w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()

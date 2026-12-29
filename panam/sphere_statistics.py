@@ -26,12 +26,14 @@ from netCDF4 import Dataset
 
 from panam import provenance
 from panam.acoustics.plotting import acoustic_plot_style
-from panam.geometry import art2umapr
+from panam.geometry import art2umapr, pitch_art_directions
+from panam.gridding import _sample_hemisphere_levels, nearest_sample_distance_deg
 from panam.sphere_io import (AAM_DEFAULT_PHI_DEG, AAM_DEFAULT_THETA_DEG, band_index, missing_level_sentinel,
                              write_aam_hemisphere_netcdf, _azimuth_reference_of, _doppler_shift_removed_of,
                              _read_scalar, _sphere_frame_of, _sphere_type_of, _run_metadata_of,
                              RUN_METADATA_VARIABLES)
 from panam.lambert_plots import plot_lambert_ea
+from panam.spectra import dBAw, power_to_db
 
 #: How a sphere file's -999 (or >1e34) cell is read: left out, or zero power.
 MISSING_MEANINGS = ('no_data', 'no_energy')
@@ -578,3 +580,68 @@ def plot_sphere_difference(result, band=None, level_range=None, grid_convention=
     fig, _, _ = plot_lambert_ea(azi, elv, field, level_range, grid_convention=grid_convention,
                                 cmap='RdBu_r', colorbar_label=label)
     return fig
+
+
+def _art_grid(phi_deg, theta_deg):
+    """``(phi, theta)`` axes, deg, as given or the AAM writer's defaults."""
+    return (np.asarray(AAM_DEFAULT_PHI_DEG if phi_deg is None else phi_deg, dtype=float).ravel(),
+            np.asarray(AAM_DEFAULT_THETA_DEG if theta_deg is None else theta_deg, dtype=float).ravel())
+
+
+def sample_distance_variable(hemisphere, phi_deg=None, theta_deg=None, field='bands_db', pitch_deg=0.0):
+    """``SAMPLE_DISTANCE`` of a hemisphere on an ART grid: how far each level was carried.
+
+    For :func:`write_aam_hemisphere_netcdf`'s ``extra_variables``.  The angle on the sphere
+    (:func:`gridding.nearest_sample_distance_deg`) from each cell to the nearest sample that
+    holds the cell's band: one the ambient gate or a cap took out of a band does not count
+    there.  A gridded cell is filled from samples up to 60 deg away in elevation and several
+    times that in azimuth, so a finite level does not say it was measured.
+
+    Args:
+        hemisphere: a :func:`depropagation.depropagate_hemisphere` result made with
+            ``third_octave=True`` and ``return_scattered=True``.
+        phi_deg, theta_deg: the ART grid, deg; default the writer's.
+        field: the third-octave field, as :func:`node_statistics_variables` takes it.
+        pitch_deg: the nose-up pitch, deg, of the frame the grid is in: the flight path
+            angle for a sphere filed in the flight-path frame.
+
+    Returns:
+        ``{'SAMPLE_DISTANCE': (array, 'DEGREE')}`` shaped (phi, theta, band); 180 for a band
+        no sample holds.
+    """
+    phi, theta = _art_grid(phi_deg, theta_deg)
+    TH, PH = np.meshgrid(theta, phi)
+    if pitch_deg != 0.0:
+        PH, TH = pitch_art_directions(PH, TH, pitch_deg)
+    azi, elv = (np.degrees(v) for v in art2umapr(np.radians(PH), np.radians(TH)))
+    scattered = hemisphere['scattered']
+    held = ~np.isnan(np.asarray(scattered['third_octave'][field], dtype=float))
+    distance = np.empty(PH.shape + (held.shape[0],))
+    # Most bands hold the same samples; each distinct set is searched once.
+    masks, which = np.unique(held, axis=0, return_inverse=True)
+    for k, mask in enumerate(masks):
+        found = nearest_sample_distance_deg(elv, azi, scattered['elv_deg'][mask], scattered['azi_deg'][mask])
+        distance[:, :, np.ravel(which) == k] = found[:, :, None]
+    return {'SAMPLE_DISTANCE': (distance, 'DEGREE')}
+
+
+def isolated_cells(hemisphere, phi_deg=None, theta_deg=None, rise_db=10.0):
+    """How many cells of the lower hemisphere stand more than ``rise_db`` dBA over the median of
+    their eight neighbors on the ART grid (phi, theta, deg; default the AAM writer's).
+
+    Directivity is smooth on that scale, so such cells are contaminated samples that
+    :func:`gridding.transient_samples` did not catch, or a coverage edge.  The rows within
+    10 deg of the poles, where one theta step crosses many phi, are left out.
+    """
+    phi, theta = _art_grid(phi_deg, theta_deg)
+    TH, PH = np.meshgrid(theta, phi)
+    azi, elv = (np.degrees(v) for v in art2umapr(np.radians(PH), np.radians(TH)))
+    frequency, levels = _sample_hemisphere_levels(hemisphere, 'third_octave', azi, np.abs(elv), -np.inf)
+    total = power_to_db(np.sum(np.power(10.0, (levels + dBAw(frequency)) / 10.0), axis=-1))
+    total[~np.isfinite(total)] = np.nan
+    padded = np.pad(total, 1, constant_values=np.nan)
+    around = np.stack([padded[1 + i:1 + i + total.shape[0], 1 + j:1 + j + total.shape[1]]
+                       for i in (-1, 0, 1) for j in (-1, 0, 1) if i or j])
+    judged = (np.isfinite(total) & (np.isfinite(around).sum(axis=0) >= 3)
+              & (np.abs(PH) <= 90.0) & (TH >= 10.0) & (TH <= 170.0))
+    return int(np.sum(total[judged] - np.nanmedian(around[:, judged], axis=0) > float(rise_db)))

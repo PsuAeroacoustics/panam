@@ -307,13 +307,23 @@ off by default, also under the wind ray model.
 
 ### 3.4 Steady segments
 
-`steady_window` gives each run its longest steady segment, and `flight_condition` labels it with
-the segment's mean ground speed and mean flight path angle. The reference values are the medians
+`steady_window` gives each run its longest steady segment that the array hears from enough
+directions, and `flight_condition` labels it with the segment's mean ground speed and mean flight
+path angle. The reference values are the medians
 of ground speed and flight path angle over the half of the record nearest (in slant distance) the
 run's reference point, the track-frame origin. With the defaults, a sample is steady when it lies
 within 4 kt and 2° of them, its roll is within 5°, and its heading changes by less than 1.5°/s;
 gaps of 2 s or less are closed, and the segment must last at least 8 s (`steady_window`'s
-keyword arguments, and `--min-steady-duration-s` for the last). A hover
+keyword arguments, and `--min-steady-duration-s` for the last).
+
+A run often holds several such segments, and the longest may be the run-in, a mile or two out,
+heard only from a few shallow directions ahead. Each segment is therefore judged by its geometry
+(`window_undersampled_share`): straight lines from its track points to the ground boards the sphere
+is built from, within the build's range and elevation limits, give the emission directions it would
+sample, and the share $s$ of the window $|\phi| \le 60^\circ$, $30^\circ \le \theta \le 150^\circ$ farther than 30°
+from all of them is what would be extrapolated. The longest segment with $s \le 0.25$ is taken; with
+none, the one with the least $s$. The built sphere is judged again by the samples it was gridded
+from, and refused when $s > 0.25$ (`--max-undersampled-share`). A hover
 (`nose_from_heading=True`) uses the whole record, with the nose along the heading and no Doppler or
 convective term.
 
@@ -856,6 +866,11 @@ reference sphere's own grid) bilinearly in power, renormalized by the interpolat
 measured cells (`write_aam_hemisphere_netcdf`, through `_sample_hemisphere_levels`). Cells with
 zero power count as measured; NaN cells do not.
 
+**Distance to the nearest sample.** The gridding of §6.2 reaches 60° in elevation, and `aspect`
+times that in azimuth, so a finite level may have been carried a long way. Each sphere built from
+flight data stores, per cell and band, the angle on the sphere to the nearest sample that holds the
+band (`SAMPLE_DISTANCE`; `nearest_sample_distance_deg`), with no aspect in it.
+
 **Missing values.** In the gridded hemisphere, $-\infty$ is measured with no energy (every
 sample in reach gated) and NaN is unmeasured (no sample in reach, or only capped ones). How
 these states are written to the sphere file (−999) and to the database (`coverage` 0) is in
@@ -865,6 +880,13 @@ For plots, spheres are drawn in the azimuthal equal-area projection centered on 
 [38] (`lambert_ea`, `lambert_lon`): $x = q\sin\lambda$, $y = q\cos\lambda$, with
 $q = 2\sin[(90^\circ - e)/2]$ and $\lambda = 180^\circ - \psi$, a view from above with the nose up
 and starboard to the right.
+
+**Transients.** Before the gridding, a sample is left out when it stands more than 10 dB out of
+its own microphone's line across the spectrum (`transient_samples`, `transient_rise_db`): the median
+over the bands of its excess over the median of the five samples either side. The samples next to it
+that stand out by more than half that go with it. Depropagated samples
+carry no spreading, so along one line they follow the directivity alone, which does not rise so far
+in every band for a moment; a pressure step on a channel does.
 
 ### 6.4 Node statistics
 
@@ -1602,7 +1624,7 @@ same module until another module is named. A script is named by its path. Tests 
 | §2.3 A-weighting | `spectra.dBAw` | `test_acoustics.py` |
 | §3.1–3.2 Geometry | `geometry.hemigen`, `art2umapr`, `pitch_art_directions`; `gridding.repitch_art_levels`; `noise_abatement_2017.local_east_north_ft`, `east_north_to_frame`, `frame_bearing_deg` | `test_lambert_geometry.py`, `test_hemisphere_geometry_accuracy.py`, `test_azimuth_reference.py`, `test_track_check.py`, `test_sphere_frame.py` |
 | §3.3 Doppler | `depropagation.depropagate_hemisphere` (`remove_doppler`, `air_relative_doppler`) | `test_generate_hemisphere.py`, `test_tone_aware_band_power.py`, `test_refracted_rays.py` |
-| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `flight_condition` | `test_noise_abatement_2017.py` |
+| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `window_undersampled_share`, `flight_condition`; `gridding.undersampled_share` | `test_noise_abatement_2017.py`, `test_sample_coverage.py` |
 | §4.1 Impedance | `ground_plane.surface_admittance` | `test_ground_validation.py` |
 | §4.2 Reflection coefficient | `ground_effect.spherical_reflection_coefficient` | `test_reflection_coefficient.py` |
 | §4.3 `ega()` | `ground_effect.ega` | `test_ega.py` |
@@ -1616,7 +1638,7 @@ same module until another module is named. A script is named by its path. Tests 
 | §5.5 Forward synthesis | `synthesis.synthesize_band_histories`, `_bin_band_absorption_db`, `doppler_shift_band_power`, `measured_band_histories`, `leave_mics_out`, `residual_statistics`; `gridding.interpolate_hemisphere_power` | `test_synthesis.py` |
 | §6.1 Fixed radius | `gridding.shepIDW`, `shepIDW_weights`, `shepIDW_apply`, `geometry.geodist` | `test_shep_idw.py`, `test_no_data.py`, `test_hemisphere_geometry_accuracy.py` |
 | §6.2 Adaptive radius | `gridding.adaptive_idw_weights`, `ADAPTIVE_INTERPOLATION` | `test_adaptive_interpolation.py`, `test_hemisphere_geometry_accuracy.py` |
-| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py` |
+| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon`; `gridding.nearest_sample_distance_deg`, `transient_samples`, `sphere_statistics.sample_distance_variable` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py`, `test_sample_coverage.py` |
 | §6.4 Node statistics | `sphere_statistics.node_statistics`, `idw_weight_matrix`, `node_statistics_variables`; `depropagation.depropagate_hemisphere` (`return_statistics`), `noise_abatement_2017.build_sphere` (`node_statistics`) | `test_node_statistics.py`, `test_noise_abatement_2017.py` |
 | §7.1–7.2 Condition, EAA | `database.build_empirical_database`, `read_vehicle_data`, `add_sphere_group`, `extract_SPL`, `spla_and_eaa_from_spectrum`, `_finite_sphere_levels`, `_measured_bins`; repeat runs: `_group_repeat_conditions`, `_extract_condition_SPL`, `_merged_run_metadata` | `test_spla_and_eaa.py`, `test_database_provenance.py`, `test_vehicle_data.py`, `test_merge_repeats.py` |
 | §7.3 Load factor | `database.add_sphere_group` | `test_load_factor_scaling.py`, `test_write_aam_hemisphere_netcdf.py` |
