@@ -1,14 +1,16 @@
 """What a sphere's samples cover: the steady stretch chosen, the refusals, the transient
-samples left out."""
+samples left out, and the coverage a database records."""
 
 import numpy as np
 import pytest
+from netCDF4 import Dataset
 
+from panam import database
 from panam import flight_acoustics as fa
 from panam import gridding
 from panam import noise_abatement_2017 as na
 from panam import sphere_statistics as ss
-from sphere_helpers import tone_flyover
+from sphere_helpers import minimal_hemisphere, tone_flyover, write_sphere_directory
 
 KNOT_FT_S = 1.68781
 RATE = 50.0
@@ -191,6 +193,58 @@ def test_a_sphere_file_says_how_far_each_band_was_carried():
     pitched = ss.sample_distance_variable(out, [0.0], [90.0], pitch_deg=8.0)['SAMPLE_DISTANCE'][0][0, 0]
     level = ss.sample_distance_variable(out, [0.0], [82.0, 98.0])['SAMPLE_DISTANCE'][0][0]
     assert any(np.allclose(pitched, row) for row in level)
+
+
+def _with_distance(path, distance):
+    with Dataset(str(path), 'a') as sphere:
+        shape = sphere['AMPLITUDE'].shape
+        sphere.createVariable('SAMPLE_DISTANCE', 'f4', ('PHI', 'THETA', 'FREQUENCY'))[:] = np.broadcast_to(distance, shape)
+
+
+def test_the_database_counts_only_cells_near_a_sample(tmp_path):
+    import glob
+    write_sphere_directory(tmp_path, [(minimal_hemisphere(), 60.0, 0.0)])
+    path, = glob.glob(str(tmp_path / '*.nc'))
+    options = dict(load_factors=None, atmosphere=fa.Atmosphere(temperature=293.15, pressure=101.325,
+                                                              relative_humidity=20.0))
+
+    def build(name, **more):
+        fa.build_empirical_database(str(tmp_path), str(tmp_path / name), **options, **more)
+        with Dataset(str(tmp_path / name)) as nod:
+            groups = {name: (np.array(group['coverage'][:]), np.array(group['dBA'][:]))
+                      for name, group in nod.groups.items() if 'coverage' in group.variables}
+        return groups
+    plain = build('plain.nod')
+    with Dataset(path) as sphere:
+        theta = np.array(sphere['THETA'][:])
+        phi = np.array(sphere['PHI'][:])
+    far = np.where(theta < 60.0, 25.0, 5.0)[None, :, None]
+    _with_distance(path, far)
+    near = build('near.nod')
+    for name, (coverage, level) in near.items():
+        np.testing.assert_array_equal(level, plain[name][1])                     # no level moves
+        assert 0 < coverage.sum() < plain[name][0].sum()
+    first = near['sphere0'][0]
+    assert first.shape[1] == theta.size and phi.size < first.shape[0]
+    assert first[:, theta < 60.0].sum() == 0
+    np.testing.assert_array_equal(first[:, theta >= 60.0], plain['sphere0'][0][:, theta >= 60.0])
+    np.testing.assert_array_equal(build('all.nod', coverage_reach_deg=None)['sphere0'][0], plain['sphere0'][0])
+    np.testing.assert_array_equal(build('wide.nod', coverage_reach_deg=30.0)['sphere0'][0], plain['sphere0'][0])
+
+
+def test_a_merged_cell_is_measured_where_any_repeat_heard_it(tmp_path):
+    paths = []
+    for name, near in (('a', 0), ('b', -1)):
+        write_sphere_directory(tmp_path / name, [(minimal_hemisphere(), 60.0, 0.0)])
+        path, = (tmp_path / name).glob('*.nc')
+        with Dataset(str(path)) as sphere:
+            distance = np.full(sphere['AMPLITUDE'].shape, 90.0)
+        distance[near] = 0.0
+        _with_distance(path, distance)
+        paths.append(str(path))
+    measured = database._extract_condition_SPL(tuple(paths), None, 1000, fa.Atmosphere(
+        temperature=293.15, pressure=101.325, relative_humidity=20.0), 'center')[-1]
+    assert measured[0].any() and measured[-1].any() and not measured[1:-1].any()
 
 
 # --- samples that are not sound -------------------------------------------------------

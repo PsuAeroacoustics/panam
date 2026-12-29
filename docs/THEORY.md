@@ -869,7 +869,9 @@ zero power count as measured; NaN cells do not.
 **Distance to the nearest sample.** The gridding of §6.2 reaches 60° in elevation, and `aspect`
 times that in azimuth, so a finite level may have been carried a long way. Each sphere built from
 flight data stores, per cell and band, the angle on the sphere to the nearest sample that holds the
-band (`SAMPLE_DISTANCE`; `nearest_sample_distance_deg`), with no aspect in it.
+band (`SAMPLE_DISTANCE`; `nearest_sample_distance_deg`), with no aspect in it. A database records a
+cell farther than 20° from any sample as unmeasured (`coverage` 0; `coverage_reach_deg`), and
+keeps its level.
 
 **Missing values.** In the gridded hemisphere, $-\infty$ is measured with no energy (every
 sample in reach gated) and NaN is unmeasured (no sample in reach, or only capped ones). How
@@ -1638,7 +1640,7 @@ same module until another module is named. A script is named by its path. Tests 
 | §5.5 Forward synthesis | `synthesis.synthesize_band_histories`, `_bin_band_absorption_db`, `doppler_shift_band_power`, `measured_band_histories`, `leave_mics_out`, `residual_statistics`; `gridding.interpolate_hemisphere_power` | `test_synthesis.py` |
 | §6.1 Fixed radius | `gridding.shepIDW`, `shepIDW_weights`, `shepIDW_apply`, `geometry.geodist` | `test_shep_idw.py`, `test_no_data.py`, `test_hemisphere_geometry_accuracy.py` |
 | §6.2 Adaptive radius | `gridding.adaptive_idw_weights`, `ADAPTIVE_INTERPOLATION` | `test_adaptive_interpolation.py`, `test_hemisphere_geometry_accuracy.py` |
-| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon`; `gridding.nearest_sample_distance_deg`, `transient_samples`, `sphere_statistics.sample_distance_variable` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py`, `test_sample_coverage.py` |
+| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon`; `gridding.nearest_sample_distance_deg`, `transient_samples`, `sphere_statistics.sample_distance_variable`, `database._near_samples` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py`, `test_sample_coverage.py` |
 | §6.4 Node statistics | `sphere_statistics.node_statistics`, `idw_weight_matrix`, `node_statistics_variables`; `depropagation.depropagate_hemisphere` (`return_statistics`), `noise_abatement_2017.build_sphere` (`node_statistics`) | `test_node_statistics.py`, `test_noise_abatement_2017.py` |
 | §7.1–7.2 Condition, EAA | `database.build_empirical_database`, `read_vehicle_data`, `add_sphere_group`, `extract_SPL`, `spla_and_eaa_from_spectrum`, `_finite_sphere_levels`, `_measured_bins`; repeat runs: `_group_repeat_conditions`, `_extract_condition_SPL`, `_merged_run_metadata` | `test_spla_and_eaa.py`, `test_database_provenance.py`, `test_vehicle_data.py`, `test_merge_repeats.py` |
 | §7.3 Load factor | `database.add_sphere_group` | `test_load_factor_scaling.py`, `test_write_aam_hemisphere_netcdf.py` |

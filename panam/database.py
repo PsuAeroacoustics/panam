@@ -292,7 +292,7 @@ def extract_SPL(filename, infreqs=None, distance=1000,
 
 def _reduce_sphere_levels(amplitude, phi, theta, frequency, radius, speed, flight_path_angle,
                           infreqs, distance, atmosphere, absorption_band_method, sphere_frame='level',
-                          with_measured=False, database_frame='level'):
+                          with_measured=False, database_frame='level', near=None):
     """:func:`extract_SPL` from levels already read, as :func:`load_nc_sphere` returns them.
 
     amplitude is dB (phi, theta, frequency), any sentinel or NaN read as no energy;
@@ -301,7 +301,8 @@ def _reduce_sphere_levels(amplitude, phi, theta, frequency, radius, speed, fligh
     radius m, SPLO, SPLA, EAA, speed, flight path angle, frequency, amplitude), the
     levels level.  with_measured appends ``measured``, (phi, theta, band) bool, True
     where a band is read from measured cells of the file's own hemisphere (every
-    finite one of a level sphere), for the builder's coverage.
+    finite one of a level sphere), for the builder's coverage; near, a bool array shaped
+    as amplitude, holds it to the cells close enough to a sample (:func:`_near_samples`).
     """
     if sphere_frame not in SPHERE_FRAMES:
         raise ValueError('sphere_frame must be one of {}, not {!r}'.format(SPHERE_FRAMES, sphere_frame))
@@ -310,20 +311,22 @@ def _reduce_sphere_levels(amplitude, phi, theta, frequency, radius, speed, fligh
     # Replace masked values with no-energy SPL
     amplitude = mask_missing_levels(amplitude)
     amplitude, phi = _drop_seam_copy(amplitude, phi)
+    near = np.isfinite(amplitude) if near is None else near[:phi.size] & np.isfinite(amplitude)
     # Check frequency range
     if infreqs is not None:
         frequency_index = (frequency >= infreqs[0]) & (frequency <= infreqs[1])
-        amplitude = amplitude[:, :, frequency_index]
+        amplitude, near = amplitude[:, :, frequency_index], near[:, :, frequency_index]
         frequency = frequency[frequency_index]
     gamma = float(np.ravel(flight_path_angle)[0])
     if sphere_frame == 'flight_path' and database_frame == 'level':
         # AAM's frame: pitched nose-up by the flight path angle (THEORY 3.2).
-        amplitude, measured = repitch_art_levels(amplitude, phi, theta, gamma)
+        measured = repitch_art_levels(np.where(near, amplitude, -np.inf), phi, theta, gamma)[1]
+        amplitude = repitch_art_levels(amplitude, phi, theta, gamma)[0]
     else:
         if sphere_frame == 'level' and database_frame == 'flight_path' and gamma != 0.0:
             raise ValueError('a level sphere at a flight path angle of {:g} deg cannot be filed in a '
                              "flight_path database; build it with database_frame='level'".format(gamma))
-        measured = np.isfinite(amplitude)
+        measured = near
     SPLO = power_to_db(np.sum(np.power(10.0, amplitude / 10.0), axis=2))
     # A-weighted OASPL and excess atmospheric attenuation
     SPLA, EAA = spla_and_eaa_from_spectrum(amplitude, frequency, distance, atmosphere, absorption_band_method)
@@ -879,9 +882,27 @@ def _mask_floor(levels, floor):
     return levels
 
 
+#: A cell farther than this from every sample that held its band is recorded as unmeasured, deg.
+#: Over 336 pairs of repeat spheres of five aircraft (100 to 2000 Hz) the band levels differ by
+#: 1.9 dB rms within 5 deg of a sample, 3.4 dB at 15 to 20 deg and 4.4 dB just beyond 20 deg.
+COVERAGE_REACH_DEG = 20.0
+
+
+def _near_samples(filename, reach_deg):
+    """(phi, theta, band) bool: the cells of a sphere file within reach_deg (deg) of a sample
+    that held their band, by its SAMPLE_DISTANCE; None for a file that carries none (a
+    prediction, a NASA sphere, or a file older than the variable) or when reach_deg is None."""
+    if reach_deg is None:
+        return None
+    with Dataset(filename, 'r') as ds:
+        if 'SAMPLE_DISTANCE' not in ds.variables:
+            return None
+        return np.ma.filled(ds.variables['SAMPLE_DISTANCE'][:], np.inf) <= float(reach_deg)
+
+
 def _extract_condition_SPL(filenames, infreqs, distance, atmosphere, absorption_band_method,
                            speed_tolerance_knots=0.0, sphere_frame='level', floor_masking='off',
-                           database_frame='level'):
+                           database_frame='level', coverage_reach_deg=COVERAGE_REACH_DEG):
     """:func:`extract_SPL` for one condition: one sphere file, or the energy average of several.
 
     Several files are averaged by :func:`sphere_statistics.average_spheres`, a -999
@@ -890,19 +911,23 @@ def _extract_condition_SPL(filenames, infreqs, distance, atmosphere, absorption_
     spread allowed between them.  The speed returned is the runs' mean, kt.
     sphere_frame is the frame the files are filed in; they are averaged in it and
     the average pitched to level.  Each file's floor cells (:func:`sphere_floor_db`) are
-    read as no data, before any average.  Returns :func:`extract_SPL`'s tuple and the
+    read as no data, before any average.  A cell is measured where one of the files has a
+    level there within coverage_reach_deg (deg) of its samples (:func:`_near_samples`).  Returns :func:`extract_SPL`'s tuple and the
     ``measured`` mask of :func:`_reduce_sphere_levels`.
     """
     if len(filenames) == 1:
         amplitude, *rest = load_nc_sphere(filenames[0])
         return _reduce_sphere_levels(_mask_floor(amplitude, sphere_floor_db(filenames[0], floor_masking)), *rest,
                                      infreqs, distance, atmosphere, absorption_band_method, sphere_frame,
-                                     with_measured=True, database_frame=database_frame)
-    spheres = []
+                                     with_measured=True, database_frame=database_frame,
+                                     near=_near_samples(filenames[0], coverage_reach_deg))
+    spheres, near = [], False
     for filename in filenames:
         sphere = sphere_statistics.read_sphere(filename, 'no_data')
         sphere['levels_db'] = _mask_floor(sphere['levels_db'], sphere_floor_db(filename, floor_masking))
         spheres.append(sphere)
+        close = _near_samples(filename, coverage_reach_deg)
+        near = near | (np.isfinite(sphere['levels_db']) & (True if close is None else close))
     average = sphere_statistics.average_spheres(
         spheres, speed_tolerance_knots=max(float(speed_tolerance_knots), 1e-9),
         flight_path_angle_tolerance_deg=1e-9)
@@ -910,7 +935,7 @@ def _extract_condition_SPL(filenames, infreqs, distance, atmosphere, absorption_
         average['levels_db'], average['phi_deg'], average['theta_deg'], average['frequency_hz'],
         np.asarray(average['radius_ft']), np.asarray(average['speed_knots']),
         np.asarray(average['flight_path_angle_deg']), infreqs, distance, atmosphere,
-        absorption_band_method, sphere_frame, with_measured=True, database_frame=database_frame)
+        absorption_band_method, sphere_frame, with_measured=True, database_frame=database_frame, near=near)
 
 
 def group_run_metadata(filename, main_rotor_area=None, main_rotor_tip_speed=None,
@@ -1209,7 +1234,8 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
                              absorption_band_method='center', merge_repeats=False,
                              merge_speed_tolerance=0.0, sphere_frame=None, coherence=None, sphere_type='BB',
                              ignore_sphere_center=False, sphere_levels_lossless=None, floor_masking='auto',
-                             database_frame='level', thrust_from='vehicle'):
+                             database_frame='level', thrust_from='vehicle',
+                             coverage_reach_deg=COVERAGE_REACH_DEG):
     """Build a NICEOPS sphere database from a directory of sphere files.
 
     directory_name holds the sphere files (every ``*.nc`` in it, unless ``spheres``
@@ -1313,7 +1339,10 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
     computed in (taken from ``atmosphere``).  Each condition group carries
     DOPPLER_SHIFT_REMOVED (0 received-frame, 1 de-Dopplerized) and a coverage
     mask: 1 where a cell was measured, 0 where it was gated, masked, mirrored
-    from the other half of the sphere, or averaged from a gated partner.  It is
+    from the other half of the sphere, averaged from a gated partner, or farther than
+    coverage_reach_deg (default 20) from every sample that held its band, as the
+    sphere's SAMPLE_DISTANCE says; a sphere without one counts every finite cell of its own
+    as measured, as does coverage_reach_deg=None.  It is
     one int8 value per channel, in the same group and order as dBA; with
     spectra it is per band, over the spectrum's own (PHI, THETA, frequency)
     dimensions, and without, a channel is measured only when all its bands are.
@@ -1426,7 +1455,7 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
                 ' and '.join(os.path.basename(f) for f in filenames), ', '.join(sorted(names))))
         return _extract_condition_SPL(filenames, infreqs, distance, atmosphere,
                                       absorption_band_method, merge_speed_tolerance, names.pop(),
-                                      floor_masking, database_frame)
+                                      floor_masking, database_frame, coverage_reach_deg)
 
     # Sorted, so group numbering and hover-sphere ties do not depend on the
     # order the filesystem happens to list the directory in.
@@ -1957,7 +1986,8 @@ def add_sphere_group(ncdatabase, groupname, phi, theta, radius, SPLA, EAA, speed
             this_group.variables['coverage'][:] = measured.all(axis=2).reshape(-1).astype(np.int8)
         this_group.variables['coverage'].description = (
             '1 = measured cell (every band measured, when there is no spectrum); 0 = unmeasured: '
-            'gated, masked, mirrored from the other half of the sphere, or averaged from a gated partner')
+            'gated, masked, mirrored from the other half of the sphere, averaged from a gated partner, '
+            'or too far from every sample')
 
     if run_metadata is not None:
         missing = ({name for name, _ in GROUP_RUN_METADATA_NUMBERS} | set(GROUP_RUN_METADATA_TEXT)) \

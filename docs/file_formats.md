@@ -96,6 +96,14 @@ file does not say which it is. The provenance stamp hashes the averaging setting
 `panam_inputs`. `write_aam_hemisphere_netcdf` writes such variables through
 its `extra_variables` argument and levels already on the ART grid through `art_levels`.
 
+**Distance to the nearest sample.** Every sphere `noise_abatement_2017.build_sphere` writes
+carries `SAMPLE_DISTANCE` (f4 (`PHI`, `THETA`, `FREQUENCY`), DEGREE) after the variables above:
+the angle on the sphere from each cell to the nearest depropagated sample that holds the band,
+180 where none does ([THEORY §6.3](THEORY.md#63-output-grids-and-coverage)). In a flight-path
+sphere it is in that frame, as the levels are. AAM and NICEOPS do not read it; the database
+builder takes `coverage` from it, and counts a sphere without one as measured wherever it has a
+level.
+
 **Node statistics.** `noise_abatement_2017.build_sphere(node_statistics=True)` (CLI
 `--node-statistics`; default off) adds two optional variables after everything else, in the
 total sphere and in each tonal and broadband part sphere. AAM and NICEOPS do not read them,
@@ -616,7 +624,7 @@ states:
 | gridded hemisphere (`depropagate_hemisphere`) | finite dB | -inf | NaN |
 | AAM sphere file | finite dB (-999 if below -100 dB) | -999 | -999 |
 | after reading (`mask_missing_levels`) | finite dB | -inf | -inf |
-| database `amplitude` / `coverage` | finite / 1 | -inf / 0 | -inf / 0 |
+| database `amplitude` / `coverage` | finite / 1, or 0 far from any sample | -inf / 0 | -inf / 0 |
 
 **Sphere file.** The writer stores -999 (`AAM_MISSING_LEVEL`) in a band when the direction
 is unmeasured (under half of its interpolation weight comes from measured cells), when the
@@ -635,7 +643,9 @@ that cell's average; with `missing='no_energy'` it is -inf, a run with zero powe
 `mask_missing_levels` reads it. NaN on disk is always no data.
 
 **Database.** A `coverage` cell is 1 only where its band level and its direction's EAA were
-finite in the source sphere. It is 0 for cells that were gated, masked or below the -100 dB
+finite in the source sphere, within 20 deg of a sample that held the band when the sphere
+says how far that is (`SAMPLE_DISTANCE`; `coverage_reach_deg`, `--coverage-reach`). A cell
+farther out keeps its level, which was carried there from other directions. Coverage is 0 for cells that were gated, masked or below the -100 dB
 floor (all -999 in the sphere file), for the mirrored upper surface, for hover cells whose
 fore/aft partner was unmeasured, and for NORAH2 NOVALUE cells, including filled ones.
 Without spectra, a channel is 1 only if every band is measured; the variable's
@@ -750,6 +760,8 @@ a time axis whose units are not `seconds since <time_origin>`.
   `AMPLITUDE_SD_DB`, and that they follow the AAM variables.
 - `tests/test_node_statistics.py` and `tests/test_noise_abatement_2017.py` pin `N_SAMPLES` and
   `AMPLITUDE_STD`, and that a sphere built without them is unchanged.
+- `tests/test_sample_coverage.py` pins `SAMPLE_DISTANCE`, and that it changes a database's
+  `coverage` and no level.
 - `tests/test_write_aam_hemisphere_netcdf.py` pins the AAM variable order, the -999
   sentinel, the masking conventions read back, and the root vehicle fields.
 - `tests/test_provenance.py` pins the provenance stamp: a stable hash for equal settings,
