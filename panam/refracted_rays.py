@@ -118,6 +118,15 @@ def uniform_wind_ray_model(speed_of_sound, wind):
     return model
 
 
+#: Most a ray tube may weaken the sound below spherical spreading over the ray's own length,
+#: dB.  Where the profile's gradient changes between layers a tube's cross section has no
+#: limit, and single rays near the horizon come back 37 dB down; the sound field does not
+#: follow.  Over fourteen passes of three aircraft, samples whose tubes are 3 to 10 dB down match
+#: their neighbors to 1 to 2 dB once corrected, those 10 to 20 dB down come out 4 dB too loud and
+#: those beyond 20 dB, 10 dB too loud.  NICEOPS caps the focusing at the same 10 dB.
+MAX_DEFOCUSING_DB = 10.0
+
+
 def external_ray_model(executable, atmosphere_path, *, frame_bearing_deg=90.0, refraction='stratified',
                        receiver='plate', receiver_heights=None, length_units='ft', threads=0, cwd=None):
     """A ray model that runs NICEOPS's ``niceops_ray_geometry`` through a profile.
@@ -133,6 +142,7 @@ def external_ray_model(executable, atmosphere_path, *, frame_bearing_deg=90.0, r
     same ground under each microphone.  Lengths are in ``length_units`` ('ft' or 'm').
     ``executable`` is a path (relative to the current directory) or a name looked
     up on PATH; the tracer runs in ``cwd``, by default a scratch directory.
+    The spreading range is held to the arc length plus :data:`MAX_DEFOCUSING_DB`.
     The model's ``source_files`` names the profile, so that a build's input
     signature (``noise_abatement_2017.run_input_files``) covers its contents.
     """
@@ -189,8 +199,9 @@ def external_ray_model(executable, atmosphere_path, *, frame_bearing_deg=90.0, r
                                grid('source_height') - (heights[None, :] if receiver == 'point' else 0.0)),
                               axis=-1)
         launch = grid('launch_deg')
+        spreading = np.minimum(grid('range'), grid('path_length') * 10.0 ** (MAX_DEFOCUSING_DB / 20.0))
         out = dict(depression_deg=-launch, travel_time=grid('travel_time'),
-                   spreading_range=grid('range'), path_length=grid('path_length'), offset=equivalent,
+                   spreading_range=spreading, path_length=grid('path_length'), offset=equivalent,
                    valid=(grid('lit') == 1) & np.isfinite(launch) & (grid('range') > 0.0))
         return out
     model.description = 'niceops_ray_geometry {} {} {}'.format(refraction, receiver, os.path.basename(atmosphere_path))

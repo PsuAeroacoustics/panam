@@ -570,10 +570,12 @@ range still apply to the straight-line distance.
 PANAM does not trace rays itself. `refracted_rays.external_ray_model` calls NICEOPS's
 `niceops_ray_geometry` through the run's measured atmosphere, and takes from it the launch angle,
 the travel time, the ray-tube spreading range, the arc length, and the geometry the plate sees at
-the ray's arrival. The ray physics is in the NICEOPS theory document. A sample is then filed at
-its launch angle rather than the straight-line elevation, at the straight line's azimuth. The
-absorption coefficient stays uniform along the ray. `refracted_rays.straight_ray_model` gives the
-straight-line answer in the same form. Without a ray model (`ray_model=None`, the default) the
+the ray's arrival. The ray physics is in the NICEOPS theory document. The spreading range is held
+to 10 dB over the arc length (`MAX_DEFOCUSING_DB`): where the profile's gradient changes between
+layers a tube's cross section has no limit, and the sound field does not follow it. A sample is
+then filed at its launch angle rather than the straight-line elevation, at the straight line's
+azimuth. The absorption coefficient stays uniform along the ray. `refracted_rays.straight_ray_model`
+gives the straight-line answer in the same form. Without a ray model (`ray_model=None`, the default) the
 paths are straight lines. The 2017 release's ray model is in
 [`database_build.md`](database_build.md#the-2017-release-settings).
 

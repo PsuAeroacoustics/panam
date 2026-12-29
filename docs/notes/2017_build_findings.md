@@ -95,6 +95,12 @@ against its x, over every track of the six aircraft, beside each layout's `true_
 The 10 ft limit on `|alt - ref_elips_ft - z|`: the largest departure in any steady window of
 the six aircraft is 3.5 ft.
 
+**Ray tubes without limit.** The 2019 S-76D's passes, flown in strong shear, had samples 10 to 37 dB
+too loud at the ends of the microphones' lines, in every band and with nothing in the recordings.
+They are rays whose tubes spread without limit where the profile's gradient changes; 0.15 percent
+of the S-76D's pairs and 0.04 percent of the R44's lie beyond the 10 dB `MAX_DEFOCUSING_DB` now
+allows, all within 20 deg of the horizon.
+
 ## Why the per-run metadata is recorded and not used
 
 The flight condition a sphere is labeled with is ground-referenced and its C_T nominal:
