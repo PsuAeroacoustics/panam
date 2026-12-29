@@ -327,6 +327,15 @@ from, and refused when $s > 0.25$ (`--max-undersampled-share`). A hover
 (`nose_from_heading=True`) uses the whole record, with the nose along the heading and no Doppler or
 convective term.
 
+The label is the geometric mean flight path angle $\gamma$. A segment is steady only within its
+tolerances, and an acceleration $\mathbf{a}$ inside them tilts the force the rotor carries.
+`effective_path_angle` is the angle of the mean velocity $\bar{\mathbf{v}}$ above the plane normal to that
+force (drag left out),
+$\gamma_e = \arcsin\left(\bar{\mathbf{v}}\cdot(\bar{\mathbf{a}} + g\hat{\mathbf{z}}) / (|\bar{\mathbf{v}}|\,|\bar{\mathbf{a}} + g\hat{\mathbf{z}}|)\right) \approx \gamma + \dot V/g$,
+with $\bar{\mathbf{a}}$ the slope of a line fitted to the velocity. NICEOPS reads a database at this
+angle by default, so $\gamma_e - \gamma$ is the error of the sphere's label there: `check_track` records
+$\gamma_e$ and flags a difference over 2°. The label itself is left as it is.
+
 ## 4. Ground and receiver models
 
 ### 4.1 Ground impedance
@@ -1626,7 +1635,7 @@ same module until another module is named. A script is named by its path. Tests 
 | §2.3 A-weighting | `spectra.dBAw` | `test_acoustics.py` |
 | §3.1–3.2 Geometry | `geometry.hemigen`, `art2umapr`, `pitch_art_directions`; `gridding.repitch_art_levels`; `noise_abatement_2017.local_east_north_ft`, `east_north_to_frame`, `frame_bearing_deg` | `test_lambert_geometry.py`, `test_hemisphere_geometry_accuracy.py`, `test_azimuth_reference.py`, `test_track_check.py`, `test_sphere_frame.py` |
 | §3.3 Doppler | `depropagation.depropagate_hemisphere` (`remove_doppler`, `air_relative_doppler`) | `test_generate_hemisphere.py`, `test_tone_aware_band_power.py`, `test_refracted_rays.py` |
-| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `window_undersampled_share`, `flight_condition`; `gridding.undersampled_share` | `test_noise_abatement_2017.py`, `test_sample_coverage.py` |
+| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `window_undersampled_share`, `flight_condition`, `effective_path_angle`; `gridding.undersampled_share` | `test_noise_abatement_2017.py`, `test_sample_coverage.py`, `test_track_check.py` |
 | §4.1 Impedance | `ground_plane.surface_admittance` | `test_ground_validation.py` |
 | §4.2 Reflection coefficient | `ground_effect.spherical_reflection_coefficient` | `test_reflection_coefficient.py` |
 | §4.3 `ega()` | `ground_effect.ega` | `test_ega.py` |

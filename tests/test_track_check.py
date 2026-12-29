@@ -307,6 +307,7 @@ def test_a_checked_build_records_the_lowest_height(tmp_path):
     with open(manifest, newline='') as handle:
         row = next(csv.DictReader(handle))
     assert row['track_flags'] == '' and float(row['min_height_above_array_ft']) == pytest.approx(300.0)
+    assert float(row['effective_path_angle_deg']) == pytest.approx(0.0, abs=1e-6)
 
 
 def test_the_dry_pass_reports_without_building(tmp_path, capsys):
@@ -320,6 +321,74 @@ def test_the_dry_pass_reports_without_building(tmp_path, capsys):
         rows = list(csv.DictReader(handle))
     assert [(r['run'], r['status']) for r in rows] == [('289108', 'refused')]
     assert not (tmp_path / 'out').exists()
+
+
+# --- the condition a window was flown at ------------------------------------------------
+
+def _maneuver(acceleration_ft_s2=0.0, fpa_deg=(-3.5, -3.5), speed_kt=100.0, duration=12.0):
+    """A pass whose speed along the path changes at a constant rate, and whose flight path angle
+    changes linearly between two values, both about their mean."""
+    time = np.arange(int(duration * RATE)) / RATE
+    speed = speed_kt * 1.68781 + acceleration_ft_s2 * (time - time.mean())
+    fpa = np.radians(np.interp(time, (0.0, time[-1]), fpa_deg))
+    vx, vz_up = speed * np.cos(fpa), speed * np.sin(fpa)
+    x = np.cumsum(vx) / RATE
+    return dict(time=time, x=x - x.mean(), y=np.zeros(time.size), z=1500.0 + np.cumsum(vz_up) / RATE,
+                vx=vx, vy=np.zeros(time.size), vz_up=vz_up, fpa_deg=np.degrees(fpa),
+                ground_speed_knots=vx / 1.68781, heading=np.full(time.size, 270.0), roll=np.zeros(time.size))
+
+
+def test_the_effective_path_angle_of_an_unaccelerated_window_is_its_path_angle():
+    for fpa in (-9.0, 0.0, 12.0):
+        track = _maneuver(fpa_deg=(fpa, fpa))
+        assert na.effective_path_angle(track, *_whole(track)) == pytest.approx(fpa, abs=1e-9)
+        turned = dict(track, vx=0.6 * track['vx'], vy=-0.8 * track['vx'])
+        assert na.effective_path_angle(turned, *_whole(turned)) == pytest.approx(fpa, abs=1e-9)
+
+
+def test_the_effective_path_angle_adds_the_acceleration_over_g():
+    """Along a level path the force's tilt is atan(a/g); a descent as fast as a/g is level."""
+    for acceleration in (1.2, -1.2):
+        track = _maneuver(acceleration, (0.0, 0.0))
+        assert na.effective_path_angle(track, *_whole(track)) == pytest.approx(
+            np.degrees(np.arctan(acceleration / 32.174)), abs=1e-3)
+    down = -np.degrees(np.arcsin(1.2 / 32.174))
+    speeding = _maneuver(1.2, (down, down))
+    assert na.effective_path_angle(speeding, *_whole(speeding)) == pytest.approx(0.0, abs=0.01)
+
+
+def test_a_steady_window_that_accelerates_is_flagged_and_not_refused():
+    """100 kt and 1.2 ft/s^2 for 10 s: steady_window takes it, and the rotor works 2 deg from
+    where the sphere is filed.  Half that acceleration is not worth a flag."""
+    track = _maneuver(1.2, duration=10.0)
+    window = na.steady_window(track)
+    assert window == _whole(track)
+    check = na.check_track(track, *window)
+    assert not check.refused and len(check.flags) == 1
+    assert 'it accelerates through the window' in check.flags[0]
+    assert '-1.4 deg, not the -3.5 deg' in check.flags[0]
+    assert check.metrics['effective_path_angle_deg'] == pytest.approx(-1.37, abs=0.02)
+    slowing = na.check_track(_maneuver(-1.2, duration=10.0), *window)
+    assert len(slowing.flags) == 1 and 'it decelerates through the window' in slowing.flags[0]
+    assert na.check_track(_maneuver(0.6, duration=10.0), *window).flags == []
+    assert na.check_track(track, *window, effective_angle_flag_deg=None).flags == []
+    assert na.check_track(track, *window, motion_flags=False).flags == []
+
+
+def test_a_window_whose_path_angle_drifts_is_flagged():
+    """Widened tolerances take a pass that goes from -5.5 to -0.5 deg; the default ones do not."""
+    track = _maneuver(fpa_deg=(-5.5, -0.5), duration=9.0)
+    window = na.steady_window(track, fpa_tolerance_deg=3.0)
+    assert window == _whole(track)
+    with pytest.raises(ValueError):
+        na.steady_window(track)
+    check = na.check_track(track, *window)
+    assert not check.refused and check.metrics['path_angle_change_deg'] == pytest.approx(5.0, abs=0.01)
+    assert any('changes by +5.0 deg' in flag for flag in check.flags)
+    assert na.check_track(track, *window, path_change_flag_deg=None).flags == [
+        flag for flag in check.flags if 'changes by' not in flag]
+    gentle = _maneuver(fpa_deg=(-5.0, -1.5), duration=9.0)
+    assert not any('changes by' in flag for flag in na.check_track(gentle, *_whole(gentle)).flags)
 
 
 # --- the 2017 data --------------------------------------------------------------------

@@ -427,9 +427,13 @@ build.
 | the window ends at a decelerating level-off | within 3 s after the window, deceleration beyond 2.5 ft/s^2 and a flight path angle more than 1.5 deg above the window's mean | the condition was left in a flare or pull-up right after the window |
 | height against the other passes at the card's flight path angle | more than 100 ft from their median | as the refusal above, but near enough to be flying |
 | window away from the card | mean flight path angle more than 2 deg from the card's `fpa` | the window was not flown at the card's condition; the sphere is labeled with the window's own condition either way |
+| acceleration through the window | effective flight path angle more than 2 deg from the mean one ([THEORY 3.4](THEORY.md#34-steady-segments)) | the rotor worked at another condition than the sphere is filed at: 1.1 ft/s^2 (0.7 kt/s) is enough |
+| flight path angle drifting | more than 4 deg end to end, by a fitted line | the sphere mixes conditions; mostly windows accepted with widened tolerances |
 
-Deceleration is not refused, because `steady_window` holds the speed within 4 kt of the
-window's median, which bounds any sustained deceleration inside it. The level-off flag
+Acceleration is not refused, because `steady_window` holds the speed within 4 kt of the
+window's median, which bounds any sustained acceleration inside it. The bound is loose for a
+short window: 8 kt over 8 s would turn the effective angle by 3 deg. To leave a flagged sphere
+out of a database, `--exclude` it, or pass `--skip-flagged`, which drops every flagged run. The level-off flag
 describes what follows the window; the sphere holds only the window's emission points.
 Hovers take no flags: their window is the whole record, and their flight path angle is the
 direction of their drift.
@@ -448,7 +452,8 @@ direction of their drift.
   `z`, or the altitude test refuses the run. A caller that accepts the altitude as it is
   passes `track_check=False`.
 
-The manifest gains `track_flags` (or `not checked`) and `min_height_above_array_ft`.
+The manifest gains `track_flags` (or `not checked`), `min_height_above_array_ft` and
+`effective_path_angle_deg`.
 
 ## Per-run metadata
 

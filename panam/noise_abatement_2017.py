@@ -961,6 +961,18 @@ LEVEL_OFF_LOOKAHEAD_S = 3.0
 #: is a level segment).  The sphere is labeled with the window's own condition either way.
 CARD_FPA_FLAG_DEG = 2.0
 
+#: A window is flagged when its mean acceleration turns the effective flight path angle this far
+#: (deg) from the one its sphere is filed at.  A steady acceleration a tilts the force the rotor
+#: carries as a climb of a/g would (1 ft/s^2, 0.6 kt/s, is 1.8 deg), and steady_window's speed
+#: tolerance lets one through: 8 kt gained over 8 s is 1.7 ft/s^2.  The value is steady_window's
+#: own tolerance on the flight path angle.  Of 685 windows of seven aircraft 10 pass it.
+EFFECTIVE_ANGLE_FLAG_DEG = 2.0
+
+#: A window is flagged when its flight path angle, fitted by a straight line, changes by more
+#: than this (deg) from end to end: all of the band the default tolerance of 2 deg either side
+#: allows, so only a window accepted with wider ones (``steady_tolerances``) can pass it by much.
+PATH_CHANGE_FLAG_DEG = 4.0
+
 #: A run is refused when its roll passes this (deg) anywhere in the window.  steady_window
 #: holds roll to 5 deg but closes gaps of up to 2 s, so a brief larger roll stays inside: up to
 #: 7.7 deg in 1,152 windows of seven aircraft.  The other two read 63 and 85 deg (298265,
@@ -1035,7 +1047,8 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
                 level_off_fpa_rise_deg=LEVEL_OFF_FPA_RISE_DEG, level_off_lookahead_s=LEVEL_OFF_LOOKAHEAD_S,
                 card_fpa_flag_deg=CARD_FPA_FLAG_DEG, averaging_s=TRACK_CHECK_AVERAGING_S, motion_flags=True,
                 max_roll_deg=MAX_ROLL_DEG, sibling_heights=None, max_sibling_height_ft=MAX_SIBLING_HEIGHT_FT,
-                sibling_height_flag_ft=SIBLING_HEIGHT_FLAG_FT):
+                sibling_height_flag_ft=SIBLING_HEIGHT_FLAG_FT,
+                effective_angle_flag_deg=EFFECTIVE_ANGLE_FLAG_DEG, path_change_flag_deg=PATH_CHANGE_FLAG_DEG):
     """Sanity of a loaded track (:func:`load_track`) over the window ``[index_start, index_stop)``
     it is to be depropagated from.
 
@@ -1071,10 +1084,14 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
       only the window's emission points, so this is no fault in the sphere; it says the
       condition was left in a maneuver right after, as a descent's flare usually is.
     * the window's mean flight path angle is more than ``card_fpa_flag_deg`` from the
-      card's ``card_fpa_deg``.
+      card's ``card_fpa_deg``;
+    * its mean acceleration puts the effective flight path angle (:func:`effective_path_angle`)
+      more than ``effective_angle_flag_deg`` from the mean angle the sphere is filed at;
+    * the flight path angle changes by more than ``path_change_flag_deg`` through the window.
 
-    Deceleration is not refused: :func:`steady_window` holds speed within a few knots of
-    the window's median, which bounds any sustained deceleration inside it.
+    Acceleration is not refused: :func:`steady_window` holds speed within a few knots of
+    the window's median, which bounds any sustained acceleration inside it, though not below
+    what turns the effective angle by a degree or two.
 
     Returns a :class:`TrackCheck`.
     """
@@ -1088,7 +1105,8 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
     t = time[window]
     metrics = dict(min_height_above_array_ft=float('nan'), mean_height_above_array_ft=float('nan'),
                    max_altitude_mismatch_ft=float('nan'), min_along_track_acceleration_ft_s2=float('nan'),
-                   plane='frame z = 0', max_roll_deg=float('nan'), sibling_height_departure_ft=float('nan'))
+                   plane='frame z = 0', max_roll_deg=float('nan'), sibling_height_departure_ft=float('nan'),
+                   effective_path_angle_deg=float('nan'), path_angle_change_deg=float('nan'))
     if z.size == 0:
         return TrackCheck(['the window is empty'], [], metrics)
     if not np.all(np.isfinite(z) & np.isfinite(x) & np.isfinite(y)):
@@ -1166,7 +1184,38 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
             flown = float(np.mean(np.asarray(track['fpa_deg'], dtype=float)[window]))
             if abs(flown - card) > float(card_fpa_flag_deg):
                 flags.append('its window is flown at {:+.1f} deg, not the card\'s {:+g} deg'.format(flown, card))
+        if 'fpa_deg' in track and 'vz_up' in track and t.size > 2 and t[-1] > t[0]:
+            fpa = np.asarray(track['fpa_deg'], dtype=float)[window]
+            filed = float(np.mean(fpa))
+            effective = effective_path_angle(track, index_start, index_stop)
+            metrics['effective_path_angle_deg'] = effective
+            if effective_angle_flag_deg is not None and abs(effective - filed) > float(effective_angle_flag_deg):
+                flags.append('it {} through the window, so its rotor works at an effective flight path angle of '
+                             '{:+.1f} deg, not the {:+.1f} deg its sphere is filed at'.format(
+                                 'accelerates' if effective > filed else 'decelerates', effective, filed))
+            if np.isfinite(fpa).all():
+                change = float(np.polyfit(t - t[0], fpa, 1)[0] * (t[-1] - t[0]))
+                metrics['path_angle_change_deg'] = change
+                if path_change_flag_deg is not None and abs(change) > float(path_change_flag_deg):
+                    flags.append('its flight path angle changes by {:+.1f} deg through the window'.format(change))
     return TrackCheck(refusals, flags, metrics)
+
+
+def effective_path_angle(track, index_start, index_stop):
+    """The effective flight path angle (deg) of a window: the mean velocity's angle above the
+    plane normal to the mean of acceleration plus gravity's reaction, which is the tip-path plane
+    when drag is left out (quasi-static).  Without acceleration it is the flight path angle;
+    speeding up raises it by about a/g and slowing down lowers it.  The mean acceleration is the
+    slope of a line fitted to each velocity component."""
+    window = slice(int(index_start), int(index_stop))
+    time = np.asarray(track['time'], dtype=float)[window]
+    velocity = np.array([np.asarray(track[k], dtype=float)[window] for k in ('vx', 'vy', 'vz_up')])
+    if time.size < 3 or not np.isfinite(velocity).all():
+        return float('nan')
+    force = np.polyfit(time - time[0], velocity.T, 1)[0] + [0.0, 0.0, STANDARD_GRAVITY / 0.3048]
+    mean = velocity.mean(axis=1)
+    size = np.linalg.norm(mean) * np.linalg.norm(force)
+    return float(np.degrees(np.arcsin(np.clip(mean @ force / size, -1.0, 1.0)))) if size > 0.0 else float('nan')
 
 
 def _height_profile(track):
@@ -2279,6 +2328,8 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
                    track_flags='; '.join(check.flags) if check is not None else 'not checked',
                    min_height_above_array_ft=(check.metrics['min_height_above_array_ft']
                                               if check is not None else float('nan')),
+                   effective_path_angle_deg=(check.metrics['effective_path_angle_deg']
+                                             if check is not None else float('nan')),
                    gross_weight_lb=run_metadata['gross_weight_lb'],
                    air_density_kg_m3=air_density, air_density_source=density_source,
                    wind_source=wind_source, wind_units=wind_units, wind_along_track=wind_along,
@@ -2919,8 +2970,8 @@ def write_manifest(path, records, failures):
               'relative_humidity', 'pressure_kpa', 'speed_of_sound_ft_s', 'board_correction',
               'rays', 'interpolation', 'gaps', 'rim_range', 'azimuth_reference', 'steady_reference',
               'track_flags', 'undersampled_share', 'transient_samples', 'isolated_cells',
-              'min_height_above_array_ft', 'gross_weight_lb', 'air_density_kg_m3', 'air_density_source',
-              'wind_source', 'wind_units', 'wind_along_track', 'wind_cross_track', 'airspeed_knots',
+              'min_height_above_array_ft', 'effective_path_angle_deg', 'gross_weight_lb', 'air_density_kg_m3',
+              'air_density_source', 'wind_source', 'wind_units', 'wind_along_track', 'wind_cross_track', 'airspeed_knots',
               *RECORDED_SETTINGS, 'panam_version', 'settings_sha256', 'error']
     if any(record.get('skipped') for record in records):
         fields.insert(fields.index('error'), 'skipped')
@@ -3071,7 +3122,8 @@ def write_track_checks(path, records):
     os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     fields = ['aircraft', 'run', 'condition', 'status', 'window_s', 'min_height_above_array_ft',
               'mean_height_above_array_ft', 'max_altitude_mismatch_ft', 'min_along_track_acceleration_ft_s2',
-              'max_roll_deg', 'sibling_height_departure_ft', 'undersampled_share', 'plane', 'reasons', 'flags']
+              'max_roll_deg', 'sibling_height_departure_ft', 'effective_path_angle_deg', 'path_angle_change_deg',
+              'undersampled_share', 'plane', 'reasons', 'flags']
     with open(path, 'w', encoding='utf-8', newline='') as handle:
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction='ignore')
         writer.writeheader()
