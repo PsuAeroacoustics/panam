@@ -24,7 +24,7 @@ from panam.acoustics.atmosphere import Atmosphere, band_absorption_db, check_abs
 from panam.spectra import (BASE2_BAND_CENTERS, dBAw, frame_length, P_REF, power_to_db, spectrogram,
                            third_octave_band_edges, _band_integrals, _bands_within,
                            _tone_aware_bands, _within_quarter_band)
-from panam.geometry import finite_difference_velocity, hemigen
+from panam.geometry import finite_difference_velocity, hemigen, tilt_directions
 from panam.absorption import path_absorption_db, _check_band_method
 from panam.gridding import (adaptive_idw_weights, ADAPTIVE_INTERPOLATION, renormalized_apply, shepIDW_apply,
                             shepIDW_weights, transient_samples)
@@ -175,6 +175,7 @@ def depropagate_hemisphere(
         tone_aware=False,
         decompose_tonal=False,
         track_nose=None,
+        track_normal=None,
         air_relative_doppler=False,
         absorption_band_method='center',
         absorption_profile=None,
@@ -381,6 +382,12 @@ def depropagate_hemisphere(
             the velocity's (the ground track), as before.  Doppler, the convective Mach number
             and the samples' angular resolution follow ``track_velocity`` either way, since
             they are the motion, not the orientation.
+        track_normal: optional (3,) or (Nt, 3) upward axis of the sphere, in the same frame and
+            of any length: the mean acceleration plus gravity's reaction, for a sphere fixed to
+            the tip-path plane.  Samples are then filed in the axes of
+            :func:`geometry.tilt_directions`.  ``min_elevation_deg``, ``max_range`` and
+            ``rim_range`` still judge the level angle, since they limit the path to the
+            microphone.  Default None: the vertical, the level frame.
         speed_of_sound: speed of sound in the length units per second (e.g., ft/s if length_units='ft').
         length_units: length units for mic/track geometry ('ft' or 'm' typically).
         r_ref: reference radius for depropagation in ``length_units``.
@@ -535,6 +542,10 @@ def depropagate_hemisphere(
         track_nose = np.asarray(track_nose, dtype=float)
         if track_nose.shape != (track_time.size, 3):
             raise ValueError('track_nose must be shape (Nt, 3) matching track_time')
+    if track_normal is not None:
+        track_normal = np.asarray(track_normal, dtype=float)
+        if track_normal.shape not in ((3,), (track_time.size, 3)):
+            raise ValueError('track_normal must be shape (3,) or (Nt, 3) matching track_time')
 
     def _as_mic_list_1d(x, *, name):
         if isinstance(x, list):
@@ -611,9 +622,10 @@ def depropagate_hemisphere(
 
     # Optional geometry convention fix
     mic_geom, pos_geom, vel_geom, nose_geom = mic_locations, track_position, track_velocity, track_nose
+    normal_geom = track_normal
     if flip_y_for_geometry:
-        mic_geom, pos_geom, vel_geom, nose_geom = (_flip_y(points) for points in
-                                                   (mic_geom, pos_geom, vel_geom, nose_geom))
+        mic_geom, pos_geom, vel_geom, nose_geom, normal_geom = (
+            _flip_y(points) for points in (mic_geom, pos_geom, vel_geom, nose_geom, normal_geom))
 
     # Emission-time geometry
     az_deg, el_deg, r_geom, t_obs, _ = hemigen(track_time, pos_geom, vel_geom, mic_geom, speed_of_sound,
@@ -672,6 +684,15 @@ def depropagate_hemisphere(
                 raise ValueError(_AIR_RELATIVE_DOPPLER_RAYS)
             doppler_geom[tidx] = air_relative_doppler_factor(vel_geom[tidx][:, None, :],
                                                              emitted, np.asarray(rays['doppler_speed'], dtype=float))
+
+    # Where the samples are filed: the level angles, or the same directions in the sphere's
+    # tilted axes.  el_deg stays the level angle, which the elevation and range limits take.
+    file_az_deg, file_el_deg = az_deg, el_deg
+    if normal_geom is not None:
+        file_az_deg, file_el_deg = (np.array(angle, dtype=float) for angle in (az_deg, el_deg))
+        file_az_deg[tidx], file_el_deg[tidx] = tilt_directions(
+            az_deg[tidx], el_deg[tidx], normal_geom if normal_geom.ndim == 1 else normal_geom[tidx],
+            vel_geom[tidx], None if nose_geom is None else nose_geom[tidx])
 
     # Regular hemisphere grid (degrees) with seam closure at 360
     azi_grid_deg = np.arange(0.0, 360.0 + 1e-9, float(azi_step))
@@ -855,7 +876,6 @@ def depropagate_hemisphere(
         # Observation times for selected emission points
         tobs_sub = t_obs[tidx, im]
         r_sub = r_geom[tidx, im]
-        az_sub = az_deg[tidx, im]
         el_sub = el_deg[tidx, im]
 
         # Keep only points that can be interpolated in time and, when
@@ -871,8 +891,8 @@ def depropagate_hemisphere(
         r_v = r_sub[valid]
         spread_v = spread_geom[tidx, im][valid] if spread_geom is not None else r_v
         path_v = path_geom[tidx, im][valid] if path_geom is not None else r_v
-        az_v = az_sub[valid]
-        el_v = el_sub[valid]
+        az_v = file_az_deg[tidx, im][valid]
+        el_v = file_el_deg[tidx, im][valid]
         source_v = pos_geom[tidx][valid]
         mic_z = mic_geom[im][2]
 
@@ -1219,6 +1239,9 @@ def depropagate_hemisphere(
             'flip_y_for_geometry': bool(flip_y_for_geometry),
             # What azimuth 180 points along: the velocity, or the track_nose given.
             'azimuth_from': 'velocity' if track_nose is None else 'nose',
+            # What elevation is measured from: the horizontal plane, or the plane normal to
+            # the track_normal given.
+            'elevation_from': 'horizontal' if track_normal is None else 'normal',
             'return_scattered': bool(return_scattered),
             'narrowband': bool(narrowband),
             'narrowband_stride': int(narrowband_stride),

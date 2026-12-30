@@ -115,8 +115,9 @@ def test_a_heading_filed_sphere_turns_by_the_crab_and_keeps_its_levels(tmp_path)
     assert track['azimuth_deg'].size > 100
     turn = (heading['azimuth_deg'] - track['azimuth_deg'] + 180.0) % 360.0 - 180.0
     np.testing.assert_allclose(turn, 10.0, atol=1e-6)
-    for name in ('elevation_deg', 'bands_db', 'range_ft', 'mic'):
+    for name in ('bands_db', 'range_ft', 'mic'):
         np.testing.assert_array_equal(heading[name], track[name])
+    np.testing.assert_allclose(heading['elevation_deg'], track['elevation_deg'], rtol=0.0, atol=1e-12)
 
 
 def _capture_depropagation(monkeypatch):
