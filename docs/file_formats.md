@@ -52,6 +52,11 @@ Attributes: `title`; `sphere_frame`, the frame `PHI` and `THETA` are filed in: `
 `level` (`build_sphere`'s; PANAM's, NICEOPS's and NORAH2's). A reader takes a sphere without it
 as `level`, with a warning ([THEORY §3.2](THEORY.md#32-directions)). And when known
 `azimuth_reference` (`track` or `heading`; a reader takes a sphere without it as `track`).
+`flight_path_angle_reference`, `effective` or `geometric` (a reader takes a sphere without it as
+`geometric`): the flight path angle the sphere is filed at. An `effective` sphere also has the f8
+scalar `EFFECTIVE_FLIGHT_PATH_ANGLE` (DEGREE) after `AMPLITUDE`, and its `PHI` and `THETA` are about
+axes tilted with the run's acceleration; `FLIGHT_PATH_ANGLE` is the track's in every file
+([database build](database_build.md#the-flight-path-angle-reference)).
 A sphere's type is its `sphere_type` attribute (`BB`, `OB12`, `NB` or `PT`, PSU-WOPWOP's), which
 must agree with the AAM flags; a sphere without it is typed by the flags, and one with neither is
 `BB` ([PSU-WOPWOP spheres](#psu-wopwop-spheres)).
@@ -194,6 +199,7 @@ Attributes:
 | `speed_reference` | `ground` or `air`: what the advance ratio and flight path angle are taken against; by default the spheres' own (PSU-WOPWOP's say `air`), else `ground` |
 | `band_type` | the bands of the spheres: `third_octave` (BB), `twelfth_octave` (OB12), `narrowband` (NB) or `pure_tone` (PT) |
 | `azimuth_reference` | `track` or `heading` (see [the heading frame](database_build.md#the-heading-frame)); always written |
+| `flight_path_angle_reference` | `effective` or `geometric`: what the groups' `flight_path_angle` is, and whether their directions are about axes tilted with the acceleration ([database build](database_build.md#the-flight-path-angle-reference)). A database without it is `geometric` |
 | `sphere_frame` | `level` (the default: flight-path spheres are pitched to level as they are read), or `flight_path` (`database_frame='flight_path'`: kept in AAM's frame, theta from the velocity). NICEOPS reads both from the version that reads `flight_path` on, and refuses any other value |
 | `build_temperature_K`, `build_pressure_kPa`, `build_relative_humidity_percent` | the atmosphere the EAA was computed in (default 293.15 K, 101.325 kPa, 20%) |
 | `hover_correction` | when one was applied: its `description`, or `applied` |
@@ -487,8 +493,8 @@ which the writers keep; a reader may rely on them.
    and `coherence_tonal_fraction` within [0, 1], one per band of the spectra.
 8. **C1.** `database_version`, when present, is an integer from 0 to
    `DATABASE_FORMAT_VERSION`.
-9. **C2.** `speed_reference`, `azimuth_reference` and `sphere_frame`, when present, take the values listed
-   above.
+9. **C2.** `speed_reference`, `azimuth_reference`, `sphere_frame` and `flight_path_angle_reference`,
+   when present, take the values listed above.
 10. **C3.** A group with `amplitude` has its band centers, in the group or shared at the
    root. A group's own `phi`, `theta` or `frequency` equals the shared one at the root.
 11. **C4.** `amplitude` is over (`PHI`, `THETA`, `frequency`), with PHI × THETA = channels and

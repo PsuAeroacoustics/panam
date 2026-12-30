@@ -100,6 +100,7 @@ The main options:
 | `--recipe FILE.toml` | none | take settings from a [build recipe](#build-recipes); options given override it |
 | `--azimuth-reference` | `track` | `track` or `heading` (see [the heading frame](#the-heading-frame)) |
 | `--sphere-frame` | `level` | `level`, or `flight_path`: AAM's frame, pitched by the run's flight path angle, for spheres handed to AAM with a deck flown at AOA 0 ([THEORY §3.2](THEORY.md#32-directions)); the database builder reads either |
+| `--flight-path-angle-reference` | `effective` | the angle and axes a sphere is filed in: `effective`, or `geometric`, the track's angle in level axes ([below](#the-flight-path-angle-reference)) |
 | `--no-track-check`, `--min-height-above-array-ft` | check on, 10 ft | see [options](#options) |
 | `--tone-aware` | off | file each tone whole in the band of its own frequency |
 | `--tone-split` | off | also write each run's tonal and broadband parts (implies `--tone-aware`; see below) |
@@ -254,6 +255,10 @@ instead (`sphere_statistics.average_spheres`), and `--merge-speed-tolerance KT` 
 spheres at one flight path angle whose speeds lie within KT of the slowest. The merged
 condition's `source_sphere` names every run, and `panam_inputs` lists each merged set as
 `merged_spheres`.
+
+The conditions are at the flight path angle the spheres are filed at, effective or geometric, and
+the root says which ([below](#the-flight-path-angle-reference)); spheres of both kinds are refused
+together.
 
 The database is level. Each sphere is read in the frame its `sphere_frame` records; one in
 AAM's flight-path frame (an AAM or NASA/ART sphere, or one built with `--sphere-frame
@@ -535,6 +540,32 @@ The root writer every database shares (`_write_database_root`) writes the attrib
 refuses to write a database without one. A NORAH2 import
 ([`norah2_import.md`](norah2_import.md)) therefore carries it too, as `track`.
 
+## The flight path angle reference
+
+A steady window may still gain or lose a few knots, and at 1 kt/s that tilts the force on the rotor
+by 3°. NICEOPS looks a flown state up at its effective flight path angle, in axes tilted with that
+force, so a sphere has to be filed the same way.
+`build_sphere(flight_path_angle_reference=...)` and `--flight-path-angle-reference` choose:
+
+- `effective` (the default): the samples are filed in axes tilted by the window's mean
+  acceleration, and the condition is the effective flight path angle
+  ([THEORY §3.2 and §3.4](THEORY.md#32-directions)). The file keeps the geometric angle in
+  `FLIGHT_PATH_ANGLE` and adds `EFFECTIVE_FLIGHT_PATH_ANGLE`. Speeding up raises the effective angle
+  above the geometric one, and slowing lowers it.
+- `geometric`: level axes and the track's angle, as every sphere built before the option existed.
+  Such a build is the same to the bit as before it, and its files say nothing.
+
+`build_empirical_database` follows its spheres and always writes the root attribute
+`flight_path_angle_reference`. A hover does not accelerate, so it goes with either.
+
+AAM and NORAH2 read a sphere at its geometric angle. `--norah2-directory` writes geometric `.hem`
+files from either build. For AAM, build with `--flight-path-angle-reference geometric`:
+`--sphere-frame flight_path` implies it, and `tools/aam_sphere_set.py` and
+`tools/sphere_to_norah2.py` refuse a sphere filed at the effective angle.
+
+The manifest's `flight_path_angle_deg` and `effective_path_angle_deg` give both angles of every run,
+and the track check flags one where they differ by more than 2°.
+
 ## The 2017 release settings
 
 The 2017 release is the B407 database built for the NICEOPS validation study. It was built
@@ -557,6 +588,7 @@ line's default added where it differs.
 | output sphere grid | PHI every 10°, THETA every 5°, 31 bands 10 Hz-10 kHz | the legacy sphere's grid (`reference_directory`) |
 | track check (`track_check`) | on | not applied: the shipped database predates the check, and B407 285236, which the check refuses, is one of its spheres |
 | azimuth frame (`azimuth_reference`) | `track` | `track` |
+| flight path angle (`flight_path_angle_reference`) | `effective` | `geometric`: the release predates the other |
 | load factors (`load_factors`) | 0.7, 1.1, 1.5, 1.9, 2.3 | 0, 1, 1.1, 1.2, 1.5, 2, 3 and 5 (`ambient_gated`, without spectra; `ambient_gated_spectral`, with), or None (`fixed_load_factor`) |
 | extended flight path angles (`extended_flight_path_angles`) | none (the hover is written at -12°, 0° and +12°) | -24° and +35° |
 | hover source (`hover_source`) | the slowest sphere within 2° of level flight, as built (received frequencies) | that run rebuilt with `build_sphere(remove_doppler=True)` |
@@ -677,5 +709,5 @@ The code is in `panam/build_recipe.py` (`load_recipe`), `panam/noise_abatement_2
 `frame_bearing_deg`, `ground_microphone_positions`, `read_winds`, `select_from_manifest`), `panam/database.py` (`build_empirical_database`,
 `read_vehicle_data`) and `panam/sphere_io.py` (`write_aam_hemisphere_netcdf`). The tests are
 `tests/test_noise_abatement_2017.py`, `tests/test_track_check.py`,
-`tests/test_run_metadata.py`, `tests/test_azimuth_reference.py`,
+`tests/test_run_metadata.py`, `tests/test_azimuth_reference.py`, `tests/test_effective_path_angle.py`,
 `tests/test_build_empirical_database_cli.py` and `tests/test_build_recipe.py`.

@@ -359,14 +359,16 @@ def test_the_effective_path_angle_adds_the_acceleration_over_g():
 
 def test_a_steady_window_that_accelerates_is_flagged_and_not_refused():
     """100 kt and 1.2 ft/s^2 for 10 s: steady_window takes it, and the rotor works 2 deg from
-    where the sphere is filed.  Half that acceleration is not worth a flag."""
+    from the track's angle.  Half that acceleration is not worth a flag."""
     track = _maneuver(1.2, duration=10.0)
     window = na.steady_window(track)
     assert window == _whole(track)
     check = na.check_track(track, *window)
     assert not check.refused and len(check.flags) == 1
     assert 'it accelerates through the window' in check.flags[0]
-    assert '-1.4 deg, not the -3.5 deg' in check.flags[0]
+    assert "its sphere is filed at an effective flight path angle of -1.4 deg, not its path's -3.5 deg" in check.flags[0]
+    level = na.check_track(track, *window, flight_path_angle_reference='geometric')
+    assert '-1.4 deg, not the -3.5 deg its sphere is filed at' in level.flags[0]
     assert check.metrics['effective_path_angle_deg'] == pytest.approx(-1.37, abs=0.02)
     slowing = na.check_track(_maneuver(-1.2, duration=10.0), *window)
     assert len(slowing.flags) == 1 and 'it decelerates through the window' in slowing.flags[0]

@@ -35,6 +35,7 @@ from panam import sphere_statistics
 from panam.sphere_io import (AZIMUTH_REFERENCES, KNOT_MPS, _per_file, per_file_cache, read_dataset, load_nc_sphere,
                              mask_missing_levels,
                              POUND_FORCE_NEWTONS, read_run_metadata, read_sphere_frame, _atomic_output,
+                             PATH_ANGLE_REFERENCES, read_filed_path_angle, read_path_angle_reference,
                              _read_azimuth_reference, _read_doppler_shift_removed, _read_scalar,
                              read_sphere_type, SPHERE_TYPES, read_sphere_vehicle, SPHERE_VEHICLE_FIELDS)
 
@@ -282,12 +283,14 @@ def extract_SPL(filename, infreqs=None, distance=1000,
     ``sphere_frame`` is the frame the file's directions are in
     (:data:`geometry.SPHERE_FRAMES`); None takes the file's own ``sphere_frame``, or
     'level' when it records none.  A flight-path sphere is pitched to level
-    (:func:`gridding.repitch_art_levels`).
+    (:func:`gridding.repitch_art_levels`).  The flight path angle returned is the one the
+    sphere is filed at (:func:`sphere_io.read_filed_path_angle`).
     """
     if sphere_frame is None:
         sphere_frame = read_sphere_frame(filename) or 'level'
-    return _reduce_sphere_levels(*load_nc_sphere(filename), infreqs, distance, atmosphere,
-                                 absorption_band_method, sphere_frame)
+    *levels, _ = load_nc_sphere(filename)
+    return _reduce_sphere_levels(*levels, np.asarray(read_filed_path_angle(filename)), infreqs, distance,
+                                 atmosphere, absorption_band_method, sphere_frame)
 
 
 def _reduce_sphere_levels(amplitude, phi, theta, frequency, radius, speed, flight_path_angle,
@@ -798,15 +801,16 @@ def _select_sphere_type(file_list, sphere_type, named):
 
 @_per_file
 def _sphere_condition(filename):
-    """The (SPEED kt, FLIGHT_PATH_ANGLE deg) a sphere file records, NaN where unreadable."""
+    """The (SPEED kt, flight path angle deg) a sphere file is filed at, NaN where unreadable:
+    the effective angle of an effective sphere (:func:`sphere_io.read_filed_path_angle`)."""
     with read_dataset(filename) as handle:
-        return _read_scalar(handle, 'SPEED'), _read_scalar(handle, 'FLIGHT_PATH_ANGLE')
+        return _read_scalar(handle, 'SPEED'), read_filed_path_angle(filename)
 
 
 def _group_repeat_conditions(filenames, speed_tolerance_knots=0.0, thrust_coefficients=None):
     """Group sphere files by flight condition, for :func:`build_empirical_database`.
 
-    Two files share a condition when their FLIGHT_PATH_ANGLE agrees to 1e-9 deg
+    Two files share a condition when the angles they are filed at agree to 1e-9 deg
     and their SPEED agrees to 1e-9 kt, or lies within speed_tolerance_knots (kt)
     of the slowest file of the group.  Returns a list of tuples of file names,
     each in the order of ``filenames``, ordered by its first file, so that
@@ -916,7 +920,8 @@ def _extract_condition_SPL(filenames, infreqs, distance, atmosphere, absorption_
     ``measured`` mask of :func:`_reduce_sphere_levels`.
     """
     if len(filenames) == 1:
-        amplitude, *rest = load_nc_sphere(filenames[0])
+        amplitude, *rest, _ = load_nc_sphere(filenames[0])
+        rest.append(np.asarray(read_filed_path_angle(filenames[0])))
         return _reduce_sphere_levels(_mask_floor(amplitude, sphere_floor_db(filenames[0], floor_masking)), *rest,
                                      infreqs, distance, atmosphere, absorption_band_method, sphere_frame,
                                      with_measured=True, database_frame=database_frame,
@@ -934,7 +939,7 @@ def _extract_condition_SPL(filenames, infreqs, distance, atmosphere, absorption_
     return _reduce_sphere_levels(
         average['levels_db'], average['phi_deg'], average['theta_deg'], average['frequency_hz'],
         np.asarray(average['radius_ft']), np.asarray(average['speed_knots']),
-        np.asarray(average['flight_path_angle_deg']), infreqs, distance, atmosphere,
+        np.asarray(sphere_statistics.filed_path_angle(average)), infreqs, distance, atmosphere,
         absorption_band_method, sphere_frame, with_measured=True, database_frame=database_frame, near=near)
 
 
@@ -1209,6 +1214,23 @@ def _resolve_azimuth_reference(filenames, argument=None):
     return values.pop() if values else fallback
 
 
+def _resolve_path_angle_reference(filenames):
+    """The single flight_path_angle_reference (:data:`sphere_io.PATH_ANGLE_REFERENCES`) of the
+    source spheres, 'geometric' for a file that records none.
+
+    A hover (SPEED 0) has no path and an upright force, so it is the same in either and is not
+    asked.  A mix is refused: NICEOPS reads the whole database at one of the two angles.
+    """
+    resolved = {f: read_path_angle_reference(f) for f in filenames
+                if not abs(_sphere_condition(f)[0]) < _REAL_HOVER_KNOTS}
+    if len(set(resolved.values())) > 1:
+        raise ValueError('flight_path_angle_reference differs between the sources of one database ({}); build every '
+                         'sphere with one'.format('; '.join('{}: {}'.format(value, ', '.join(
+                             os.path.basename(f) for f, v in resolved.items() if v == value))
+                             for value in sorted(set(resolved.values())))))
+    return next(iter(resolved.values()), 'geometric')
+
+
 # ---- Building a database ----
 
 def _in_per_file_cache(build):
@@ -1363,6 +1385,13 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
     oriented by its heading whatever this says, on both sides (``hover_source``
     is not consulted).
 
+    Each condition is filed at the angle its sphere is
+    (:data:`sphere_io.PATH_ANGLE_REFERENCES`): the effective flight path angle for the spheres
+    :func:`noise_abatement_2017.build_sphere` makes by default, the geometric one for any that
+    record none.  The repeats, the near-level conditions and the hover source are judged by that
+    angle, the root attribute flight_path_angle_reference tells NICEOPS which it is, and
+    spheres of both in one database are refused.
+
     The database is level (``docs/THEORY.md`` section 3.2), and its root attribute
     sphere_frame says so.  Each source sphere is read in the frame it records
     (:data:`geometry.SPHERE_FRAMES`): a 'flight_path' sphere, AAM's, is pitched to level
@@ -1403,7 +1432,7 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
     none, and NICEOPS takes its defaults.
 
     NICEOPS takes one sphere per flight condition, so two spheres with the
-    same SPEED and FLIGHT_PATH_ANGLE (equal to 1e-9 kt and deg) are refused.
+    same SPEED and filed flight path angle (equal to 1e-9 kt and deg) are refused.
     merge_repeats=True energy-averages them instead, with
     :func:`sphere_statistics.average_spheres` (a -999 cell is no data, left out
     of that cell's average), into one condition at the runs' mean speed; with
@@ -1550,6 +1579,13 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
     doppler = _resolve_doppler_shift_removed(file_list, doppler_shift_removed)
     azimuth = _resolve_azimuth_reference(file_list, azimuth_reference)
     sphere_frames = _resolve_sphere_frames(file_list, sphere_frame)
+    path_angle_reference = _resolve_path_angle_reference(file_list)
+    if path_angle_reference == 'effective':
+        if database_frame != 'level':
+            raise ValueError("spheres filed at the effective flight path angle make a 'level' database; the "
+                             'flight-path frame is pitched by the geometric angle')
+        # Recorded only here, so that a database of geometric spheres keeps the settings it had.
+        settings['flight_path_angle_reference'] = path_angle_reference
 
     # Set up the database.  Written to a temporary file and moved into place
     # only when complete (_atomic_output); the with block closes it explicitly,
@@ -1564,6 +1600,7 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
                              sphere_levels_lossless=lossless, air_density=vehicle['air_density_kg_m3'],
                              sphere_frame=database_frame,
                              azimuth_reference=azimuth,
+                             flight_path_angle_reference=path_angle_reference,
                              # A fixed panam_tool value (docs/file_formats.md): it kept its name when the
                              # function moved here.
                              provenance=_provenance.build_provenance(
@@ -1745,13 +1782,16 @@ def build_empirical_database(directory_name, database_filename, load_factors=np.
 def _write_database_root(ncdatabase, *, fixed_load_factor, speed_reference, atmosphere,
                          main_rotor_radius, main_rotor_tip_speed, vehicle_weight_newtons,
                          azimuth_reference, provenance=None, band_type=None, prediction_radius=None,
-                         sphere_levels_lossless=False, air_density=None, sphere_frame='level'):
+                         sphere_levels_lossless=False, air_density=None, sphere_frame='level',
+                         flight_path_angle_reference='geometric'):
     """Write the root flags, build atmosphere and vehicle data every database carries.
 
     Shared by :func:`build_empirical_database` and :func:`norah2.build_database_from_norah2`.
     The vehicle values are skipped when None.  azimuth_reference (one of
     :data:`AZIMUTH_REFERENCES`) is required, so that no database is written
     without saying which frame its spheres' azimuth is measured in.
+    flight_path_angle_reference (one of :data:`sphere_io.PATH_ANGLE_REFERENCES`) is the angle
+    the conditions are filed at.
     provenance, a stamp from :func:`provenance.build_provenance`, is written
     as the root ``panam_*`` text attributes; None writes none.
     """
@@ -1787,6 +1827,10 @@ def _write_database_root(ncdatabase, *, fixed_load_factor, speed_reference, atmo
     if sphere_frame not in SPHERE_FRAMES:
         raise ValueError('sphere_frame must be one of {}, not {!r}'.format(SPHERE_FRAMES, sphere_frame))
     ncdatabase.sphere_frame = sphere_frame
+    if flight_path_angle_reference not in PATH_ANGLE_REFERENCES:
+        raise ValueError('flight_path_angle_reference must be one of {}, not {!r}'.format(
+            PATH_ANGLE_REFERENCES, flight_path_angle_reference))
+    ncdatabase.flight_path_angle_reference = flight_path_angle_reference
     ncdatabase.build_temperature_K = float(atmosphere.temperature)
     ncdatabase.build_pressure_kPa = float(atmosphere.pressure)
     ncdatabase.build_relative_humidity_percent = float(atmosphere.relative_humidity)

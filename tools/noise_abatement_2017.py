@@ -19,6 +19,7 @@ from collections import defaultdict
 from panam import build_recipe
 from panam import flight_acoustics as fa
 from panam import noise_abatement_2017 as na
+from panam.sphere_io import PATH_ANGLE_REFERENCES
 
 
 def _float_or_none(value):
@@ -111,6 +112,11 @@ def make_parser():
                         help="'track' (the default for flight) measures each sphere's azimuth from the ground track; "
                              "'heading' from the tracked INS heading, with Doppler and depropagation "
                              'still on the ground velocity.  Written to every sphere and so to the database')
+    parser.add_argument('--flight-path-angle-reference', choices=PATH_ANGLE_REFERENCES, default=None,
+                        help="what the spheres are filed by: 'effective', the flight path angle corrected for the "
+                             "window's acceleration, in axes tilted with the force on the rotor, or 'geometric', the "
+                             "track's angle in level axes, for AAM and NORAH2 (default: effective, or geometric with "
+                             '--sphere-frame flight_path)')
     parser.add_argument('--sphere-frame', choices=('level', 'flight_path'), default='level',
                         help="the frame each sphere is filed in: level (default; PANAM's and the "
                              "database's) or flight_path (AAM's, pitched by the run's flight path angle, "
@@ -336,7 +342,7 @@ def build_options(args):
         tone_aware=args.tone_aware or args.tone_split,
         tone_split=args.tone_split,
         node_statistics=args.node_statistics,
-        sphere_frame=args.sphere_frame,
+        sphere_frame=args.sphere_frame, flight_path_angle_reference=args.flight_path_angle_reference,
         track_datum=args.track_datum,
         steady_fallback=args.steady_fallback,
         steady_tolerances=dict(args.steady_tolerances) if args.steady_tolerances else None,
@@ -409,7 +415,8 @@ def _run_command(parser, args, options):
                                  steady_fallback=options['steady_fallback'],
                                  steady_tolerances=options['steady_tolerances'],
                                  max_propagation_range_ft=options['max_propagation_range_ft'],
-                                 min_elevation_deg=options['min_elevation_deg'])
+                                 min_elevation_deg=options['min_elevation_deg'],
+                                 flight_path_angle_reference=options['flight_path_angle_reference'])
         for record in checks:
             record['aircraft'] = aircraft
             if record['status'] != 'ok':

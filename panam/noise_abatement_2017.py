@@ -76,7 +76,9 @@ from panam import local_paths
 from panam import provenance
 from panam import refracted_rays
 from panam import sphere_statistics
+from panam.geometry import tilt_directions
 from panam.gridding import undersampled_share
+from panam.sphere_io import PATH_ANGLE_REFERENCES
 
 #: Name under which :mod:`local_paths` finds the dataset root.
 DATA_ROOT_NAME = 'noise_abatement_2017'
@@ -631,28 +633,34 @@ def steady_window(track, speed_tolerance_knots=4.0, fpa_tolerance_deg=2.0,
 
 
 def window_undersampled_share(track, index_start, index_stop, ground_mics, *, max_range_ft=2000.0,
-                              min_elevation_deg=2.0, point_stride=10):
+                              min_elevation_deg=2.0, point_stride=10,
+                              flight_path_angle_reference='effective'):
     """Share (0 to 1) of the sphere's window that matters with no emission direction near it.
 
     From the geometry alone, before any audio: every ``point_stride``-th sample of the window
     to every ground board (``ground_mics``, (n, 3), ft, in the track frame) along a straight
     line, kept within ``max_range_ft`` and at least ``min_elevation_deg`` below the horizon, is
     a sample; the share is :func:`gridding.undersampled_share` of them, the azimuth measured
-    from the ground velocity.  1.0 when no pair is left.
+    from the ground velocity and, for an 'effective' ``flight_path_angle_reference``, the axes
+    tilted with the window's force as :func:`build_sphere` tilts them.  1.0 when no pair is left.
     """
     window = slice(int(index_start), int(index_stop), max(1, int(point_stride)))
     source = np.column_stack([np.asarray(track[c], dtype=float)[window] for c in ('x', 'y', 'z')])
-    vx, vy = (np.asarray(track[c], dtype=float)[window] for c in ('vx', 'vy'))
+    velocity = np.column_stack([np.asarray(track[c], dtype=float)[window] for c in ('vx', 'vy', 'vz_up')])
     line = np.asarray(ground_mics, dtype=float).reshape(-1, 3)[None, :, :] - source[:, None, :]
     distance = np.linalg.norm(line, axis=-1)
     plan = np.hypot(line[..., 0], line[..., 1])
     elevation = np.degrees(np.arctan2(-line[..., 2], plan))
-    course = np.arctan2(vy, vx)[:, None]
+    course = np.arctan2(velocity[:, 1], velocity[:, 0])[:, None]
     # UMAPR: 180 ahead, 90 starboard, and the track frame's y is to port of x.
     azimuth = 180.0 + np.degrees(np.arctan2(line[..., 1], line[..., 0]) - course)
     kept = (distance <= float(max_range_ft)) & (elevation >= float(min_elevation_deg))
     if not kept.any():
         return 1.0
+    if flight_path_angle_reference == 'effective':
+        force = window_force(track, index_start, index_stop)
+        if np.isfinite(force).all():
+            azimuth, elevation = tilt_directions(azimuth, elevation, force, velocity)
     return undersampled_share(elevation[kept], azimuth[kept])
 
 
@@ -962,10 +970,11 @@ LEVEL_OFF_LOOKAHEAD_S = 3.0
 CARD_FPA_FLAG_DEG = 2.0
 
 #: A window is flagged when its mean acceleration turns the effective flight path angle this far
-#: (deg) from the one its sphere is filed at.  A steady acceleration a tilts the force the rotor
+#: (deg) from the track's.  A steady acceleration a tilts the force the rotor
 #: carries as a climb of a/g would (1 ft/s^2, 0.6 kt/s, is 1.8 deg), and steady_window's speed
 #: tolerance lets one through: 8 kt gained over 8 s is 1.7 ft/s^2.  The value is steady_window's
-#: own tolerance on the flight path angle.  Of 685 windows of seven aircraft 10 pass it.
+#: own tolerance on the flight path angle.  Of 685 windows of seven aircraft 10 pass it.  An
+#: effective sphere (:func:`build_sphere`) is corrected for it, so the flag is then no fault.
 EFFECTIVE_ANGLE_FLAG_DEG = 2.0
 
 #: A window is flagged when its flight path angle, fitted by a straight line, changes by more
@@ -1048,7 +1057,8 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
                 card_fpa_flag_deg=CARD_FPA_FLAG_DEG, averaging_s=TRACK_CHECK_AVERAGING_S, motion_flags=True,
                 max_roll_deg=MAX_ROLL_DEG, sibling_heights=None, max_sibling_height_ft=MAX_SIBLING_HEIGHT_FT,
                 sibling_height_flag_ft=SIBLING_HEIGHT_FLAG_FT,
-                effective_angle_flag_deg=EFFECTIVE_ANGLE_FLAG_DEG, path_change_flag_deg=PATH_CHANGE_FLAG_DEG):
+                effective_angle_flag_deg=EFFECTIVE_ANGLE_FLAG_DEG, path_change_flag_deg=PATH_CHANGE_FLAG_DEG,
+                flight_path_angle_reference='effective'):
     """Sanity of a loaded track (:func:`load_track`) over the window ``[index_start, index_stop)``
     it is to be depropagated from.
 
@@ -1086,7 +1096,9 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
     * the window's mean flight path angle is more than ``card_fpa_flag_deg`` from the
       card's ``card_fpa_deg``;
     * its mean acceleration puts the effective flight path angle (:func:`effective_path_angle`)
-      more than ``effective_angle_flag_deg`` from the mean angle the sphere is filed at;
+      more than ``effective_angle_flag_deg`` from the mean flight path angle.  The flag says
+      which of the two the sphere is filed at (``flight_path_angle_reference``,
+      :func:`build_sphere`'s);
     * the flight path angle changes by more than ``path_change_flag_deg`` through the window.
 
     Acceleration is not refused: :func:`steady_window` holds speed within a few knots of
@@ -1186,13 +1198,16 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
                 flags.append('its window is flown at {:+.1f} deg, not the card\'s {:+g} deg'.format(flown, card))
         if 'fpa_deg' in track and 'vz_up' in track and t.size > 2 and t[-1] > t[0]:
             fpa = np.asarray(track['fpa_deg'], dtype=float)[window]
-            filed = float(np.mean(fpa))
+            path = float(np.mean(fpa))
             effective = effective_path_angle(track, index_start, index_stop)
             metrics['effective_path_angle_deg'] = effective
-            if effective_angle_flag_deg is not None and abs(effective - filed) > float(effective_angle_flag_deg):
-                flags.append('it {} through the window, so its rotor works at an effective flight path angle of '
-                             '{:+.1f} deg, not the {:+.1f} deg its sphere is filed at'.format(
-                                 'accelerates' if effective > filed else 'decelerates', effective, filed))
+            if effective_angle_flag_deg is not None and abs(effective - path) > float(effective_angle_flag_deg):
+                said = ('its sphere is filed at an effective flight path angle of {:+.1f} deg, not its path\'s {:+.1f} '
+                        'deg' if flight_path_angle_reference == 'effective' else
+                        'its rotor works at an effective flight path angle of {:+.1f} deg, not the {:+.1f} deg its '
+                        'sphere is filed at')
+                flags.append('it {} through the window, so {}'.format(
+                    'accelerates' if effective > path else 'decelerates', said.format(effective, path)))
             if np.isfinite(fpa).all():
                 change = float(np.polyfit(t - t[0], fpa, 1)[0] * (t[-1] - t[0]))
                 metrics['path_angle_change_deg'] = change
@@ -1201,19 +1216,34 @@ def check_track(track, index_start, index_stop, *, ground_mics=None, ref_elips_f
     return TrackCheck(refusals, flags, metrics)
 
 
+def _window_velocity(track, index_start, index_stop):
+    """``(time (n,) s, velocity (3, n) ft/s)`` of a window, z up in the track frame."""
+    window = slice(int(index_start), int(index_stop))
+    return (np.asarray(track['time'], dtype=float)[window],
+            np.array([np.asarray(track[k], dtype=float)[window] for k in ('vx', 'vy', 'vz_up')]))
+
+
+def window_force(track, index_start, index_stop):
+    """(3,) force per unit mass a window's rotor carries, ft/s^2, z up in the track frame: the
+    mean acceleration, the slope of a line fitted to each velocity component, plus gravity's
+    reaction.  Drag is left out, and its direction is taken as the tip-path plane's normal.
+    NaN for fewer than 3 samples or a velocity that is not finite.
+    """
+    time, velocity = _window_velocity(track, index_start, index_stop)
+    if time.size < 3 or not np.isfinite(velocity).all():
+        return np.full(3, np.nan)
+    return np.polyfit(time - time[0], velocity.T, 1)[0] + [0.0, 0.0, STANDARD_GRAVITY / 0.3048]
+
+
 def effective_path_angle(track, index_start, index_stop):
     """The effective flight path angle (deg) of a window: the mean velocity's angle above the
-    plane normal to the mean of acceleration plus gravity's reaction, which is the tip-path plane
-    when drag is left out (quasi-static).  Without acceleration it is the flight path angle;
-    speeding up raises it by about a/g and slowing down lowers it.  The mean acceleration is the
-    slope of a line fitted to each velocity component."""
-    window = slice(int(index_start), int(index_stop))
-    time = np.asarray(track['time'], dtype=float)[window]
-    velocity = np.array([np.asarray(track[k], dtype=float)[window] for k in ('vx', 'vy', 'vz_up')])
-    if time.size < 3 or not np.isfinite(velocity).all():
+    plane normal to :func:`window_force`, which is the tip-path plane when drag is left out
+    (quasi-static).  Without acceleration it is the flight path angle; speeding up raises it by
+    about a/g and slowing down lowers it."""
+    force = window_force(track, index_start, index_stop)
+    if not np.isfinite(force).all():
         return float('nan')
-    force = np.polyfit(time - time[0], velocity.T, 1)[0] + [0.0, 0.0, STANDARD_GRAVITY / 0.3048]
-    mean = velocity.mean(axis=1)
+    mean = _window_velocity(track, index_start, index_stop)[1].mean(axis=1)
     size = np.linalg.norm(mean) * np.linalg.norm(force)
     return float(np.degrees(np.arcsin(np.clip(mean @ force / size, -1.0, 1.0)))) if size > 0.0 else float('nan')
 
@@ -1284,7 +1314,8 @@ def run_track_check(test, run, track, index_start, index_stop, hover=False, **th
                        **thresholds)
 
 
-def run_undersampling(test, run, track, *, max_range_ft=2000.0, min_elevation_deg=2.0, gate_ambient=True):
+def run_undersampling(test, run, track, *, max_range_ft=2000.0, min_elevation_deg=2.0, gate_ambient=True,
+                      flight_path_angle_reference='effective'):
     """The ``undersampled`` function of one run for :func:`steady_window`: a stretch's
     :func:`window_undersampled_share` over the ground boards that recorded the run, and its
     ambient run too when ``gate_ambient`` (:func:`_usable_mics`); None, with a warning, when
@@ -1297,7 +1328,8 @@ def run_undersampling(test, run, track, *, max_range_ft=2000.0, min_elevation_de
     def share(index_start, index_stop):
         return window_undersampled_share(track, index_start, index_stop, mics,
                                          max_range_ft=np.inf if max_range_ft is None else max_range_ft,
-                                         min_elevation_deg=min_elevation_deg)
+                                         min_elevation_deg=min_elevation_deg,
+                                         flight_path_angle_reference=flight_path_angle_reference)
     return share
 
 
@@ -1855,6 +1887,23 @@ RECORDED_SETTINGS = (
 )
 
 
+def resolve_path_angle_reference(reference, sphere_frame='level'):
+    """What :func:`build_sphere` files a sphere by, one of :data:`sphere_io.PATH_ANGLE_REFERENCES`.
+
+    None is 'effective', but 'geometric' in the flight-path ``sphere_frame``: AAM pitches a
+    sphere by its track's geometric angle, so asking for 'effective' there is refused.
+    """
+    if reference is None:
+        return 'geometric' if sphere_frame == 'flight_path' else 'effective'
+    if reference not in PATH_ANGLE_REFERENCES:
+        raise ValueError('flight_path_angle_reference must be one of {}, not {!r}'.format(
+            PATH_ANGLE_REFERENCES, reference))
+    if reference == 'effective' and sphere_frame == 'flight_path':
+        raise ValueError("flight_path_angle_reference 'effective' files a 'level' sphere; AAM's flight_path "
+                         "frame is pitched by the geometric angle")
+    return reference
+
+
 def _sphere_settings(arguments):
     """The provenance settings and inputs of a :func:`build_sphere` call.
 
@@ -1873,6 +1922,11 @@ def _sphere_settings(arguments):
     # Likewise the steady-window fallback, which changes only runs that had no window.
     if not settings.get('steady_fallback', False):
         settings.pop('steady_fallback', None)
+    # A geometric build is the one every build was before the effective angle.
+    settings['flight_path_angle_reference'] = resolve_path_angle_reference(
+        settings['flight_path_angle_reference'], settings['sphere_frame'])
+    if settings['flight_path_angle_reference'] == 'geometric':
+        settings.pop('flight_path_angle_reference')
     # Whether an existing file may be replaced changes no level: a resumed build with
     # overwrite=False must still match the sphere a default build wrote.
     settings.pop('overwrite', None)
@@ -1905,7 +1959,8 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
                  min_height_above_array_ft=MIN_HEIGHT_ABOVE_ARRAY_FT, air_relative_doppler=False,
                  absorption_profile=None, absorption_band_method='center', node_statistics=False,
                  sphere_frame='level', steady_tolerances=None,
-                 max_undersampled_share=MAX_UNDERSAMPLED_SHARE, transient_rise_db=10.0):
+                 max_undersampled_share=MAX_UNDERSAMPLED_SHARE, transient_rise_db=10.0,
+                 flight_path_angle_reference=None):
     """Depropagate one run into an AAM-style source sphere.
 
     The window is the longest steady stretch over the array (:func:`steady_window`), judged by
@@ -1951,6 +2006,17 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     without a second resampling; or 'flight_path', AAM's, pitched by the run's flight path
     angle, for a sphere handed to AAM with a deck flown at AOA 0.  The builder reads either.
 
+    ``flight_path_angle_reference`` (:data:`sphere_io.PATH_ANGLE_REFERENCES`) is what the
+    sphere is filed by.  'effective' (the default of a 'level' sphere) corrects for a window that
+    speeds up, slows down or turns: the directions are taken in axes whose vertical is the
+    window's :func:`window_force` (:func:`geometry.tilt_directions`), which stay fixed to the
+    tip-path plane, and a database files the sphere at its :func:`effective_path_angle`, as
+    NICEOPS then reads it at each state's own.  'geometric' leaves the axes level and the angle
+    the track's, bit for bit as before; it is what AAM and NORAH2 read, so it is the
+    'flight_path' ``sphere_frame``'s, and a NORAH2 file is made from a depropagation of its own.
+    ``FLIGHT_PATH_ANGLE`` is the track's angle either way.  A hover (``nose_from_heading``)
+    has no path: its axes stay level and its effective angle is 0.
+
     ``wind``, if given, is the wind at the aircraft over the window, as
     :func:`normalize_wind` takes it: components or speed and direction, with the ``units``
     and ``source`` the caller declares (nothing is assumed about either).  The sphere then
@@ -1988,7 +2054,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
 
     ``samples_path``, if given, also saves the scattered samples (before gridding) to that
     .npz: azimuth and elevation (deg, panam's convention: 180 ahead, elevation positive
-    below the horizon), band centers, band levels (dB at ``r_ref_ft``, bands x samples),
+    below the horizon, in the sphere's own axes), band centers, band levels (dB at ``r_ref_ft``, bands x samples),
     microphone, slant range and source height (ft).
 
     ``ray_model`` (see :mod:`refracted_rays`) depropagates along refracted rays
@@ -2062,6 +2128,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     stamp's ``settings_sha256``.
     """
     settings, inputs = _sphere_settings(locals())
+    flight_path_angle_reference = resolve_path_angle_reference(flight_path_angle_reference, sphere_frame)
     if rim_elevation_deg is None:
         rim_elevation_deg = DEFAULT_RIM_ELEVATION_DEG
     if tone_split and not tone_aware:
@@ -2079,8 +2146,16 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
             track, local_fallback=steady_fallback, min_duration_s=min_steady_duration_s,
             max_array_range=max_array_range_ft, path_sign=card_path_sign(row), tolerances=steady_tolerances,
             undersampled=run_undersampling(test, run, track, max_range_ft=max_propagation_range_ft,
-                                           min_elevation_deg=min_elevation_deg, gate_ambient=gate_ambient))
+                                           min_elevation_deg=min_elevation_deg, gate_ambient=gate_ambient,
+                                           flight_path_angle_reference=flight_path_angle_reference))
     speed_knots, fpa_deg = flight_condition(track, index_start, index_stop)
+    normal, effective_fpa_deg = None, 0.0
+    if flight_path_angle_reference == 'effective' and not nose_from_heading:
+        normal = window_force(track, index_start, index_stop)
+        effective_fpa_deg = effective_path_angle(track, index_start, index_stop)
+        if not np.isfinite(effective_fpa_deg):
+            raise ValueError('Run {}: its velocity is not finite over the window, so it has no effective flight path '
+                             "angle (flight_path_angle_reference='geometric' does without)".format(run))
 
     if azimuth_reference is None:
         azimuth_reference = 'heading' if nose_from_heading else 'track'
@@ -2094,7 +2169,8 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     check = None
     if track_check:
         check = run_track_check(test, run, track, index_start, index_stop, hover=nose_from_heading,
-                                min_height_ft=min_height_above_array_ft)
+                                min_height_ft=min_height_above_array_ft,
+                                flight_path_angle_reference=flight_path_angle_reference)
         if check.refused:
             raise TrackRefused('Run {} (card {}) refused: {}'.format(run, row.get('test_cond'),
                                                                    '; '.join(check.refusals)))
@@ -2239,7 +2315,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
     band_low = float(band_centers.min()) / 2.0 ** (1.0 / 6.0)
     band_high = float(band_centers.max()) * 2.0 ** (1.0 / 6.0)
 
-    hemisphere = fa.depropagate_hemisphere(
+    depropagation = dict(
         mic_locations=locations,
         pressure=pressures,
         time=times,
@@ -2287,6 +2363,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
         absorption_band_method=absorption_band_method,
         return_statistics=node_statistics,
     )
+    hemisphere = fa.depropagate_hemisphere(track_normal=normal, **depropagation)
     scattered = hemisphere['scattered']
     transients = hemisphere['metadata']['transient_samples']
     if transients:
@@ -2328,8 +2405,10 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
                    track_flags='; '.join(check.flags) if check is not None else 'not checked',
                    min_height_above_array_ft=(check.metrics['min_height_above_array_ft']
                                               if check is not None else float('nan')),
-                   effective_path_angle_deg=(check.metrics['effective_path_angle_deg']
-                                             if check is not None else float('nan')),
+                   flight_path_angle_reference=flight_path_angle_reference,
+                   effective_path_angle_deg=(
+                       effective_fpa_deg if flight_path_angle_reference == 'effective' else
+                       check.metrics['effective_path_angle_deg'] if check is not None else float('nan')),
                    gross_weight_lb=run_metadata['gross_weight_lb'],
                    air_density_kg_m3=air_density, air_density_source=density_source,
                    wind_source=wind_source, wind_units=wind_units, wind_along_track=wind_along,
@@ -2360,6 +2439,10 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
             bands = dict(hemisphere['third_octave'], bands_db=hemisphere['third_octave'][part + '_db'])
             spheres.append((part_paths[part], dict(hemisphere, third_octave=bands), '{} {}'.format(title, part),
                             part + '_db'))
+    # A geometric sphere says nothing, as every sphere before the effective angle.
+    filed_by = ({} if flight_path_angle_reference == 'geometric' else
+                dict(effective_flight_path_angle_deg=effective_fpa_deg,
+                     flight_path_angle_reference=flight_path_angle_reference))
     for path, sphere, sphere_name, field in spheres:
         # Each file is stamped with its own name; the settings, and their hash, are shared.
         stamp = provenance.build_provenance(
@@ -2375,6 +2458,7 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
             radius_ft=r_ref_ft,
             speed_knots=speed_knots,
             flight_path_angle_deg=fpa_deg,
+            **filed_by,
             title=sphere_name,
             overwrite=overwrite,
             doppler_shift_removed=1.0 if remove_doppler else 0.0,
@@ -2396,9 +2480,12 @@ def build_sphere(test, run, output_path, *, reference_sphere=None,
         norah2_output_path = os.path.join(norah2_directory, norah2_file_name(
             AIRCRAFT_SPHERE_PREFIX.get(test.aircraft, test.aircraft),
             speed_knots, fpa_deg, row.get('run_num', run)))
+        # NORAH2 reads its hemispheres level, at the track's flight path angle.
+        level = hemisphere if normal is None else fa.depropagate_hemisphere(
+            **dict(depropagation, return_scattered=False, return_statistics=False, decompose_tonal=False))
         fa.write_norah2_hemisphere(
             norah2_output_path,
-            hemisphere,
+            level,
             speed_knots=speed_knots,
             flight_path_angle_deg=fpa_deg,
             test_point='Run {}'.format(row.get('run_num', run)),
@@ -2970,7 +3057,7 @@ def write_manifest(path, records, failures):
               'relative_humidity', 'pressure_kpa', 'speed_of_sound_ft_s', 'board_correction',
               'rays', 'interpolation', 'gaps', 'rim_range', 'azimuth_reference', 'steady_reference',
               'track_flags', 'undersampled_share', 'transient_samples', 'isolated_cells',
-              'min_height_above_array_ft', 'effective_path_angle_deg', 'gross_weight_lb', 'air_density_kg_m3',
+              'min_height_above_array_ft', 'flight_path_angle_reference', 'effective_path_angle_deg', 'gross_weight_lb', 'air_density_kg_m3',
               'air_density_source', 'wind_source', 'wind_units', 'wind_along_track', 'wind_cross_track', 'airspeed_knots',
               *RECORDED_SETTINGS, 'panam_version', 'settings_sha256', 'error']
     if any(record.get('skipped') for record in records):
@@ -3053,19 +3140,21 @@ def read_winds(path):
 def check_tracks(aircraft, *, root=None, runs=None, steady_only=True, hovers=False,
                  max_array_range_ft=None, min_steady_duration_s=8.0, track_datum='track',
                  steady_fallback=False, steady_tolerances=None, max_propagation_range_ft=2000.0,
-                 min_elevation_deg=2.0, **thresholds):
+                 min_elevation_deg=2.0, flight_path_angle_reference=None, **thresholds):
     """Run :func:`check_track` over one aircraft's tracks without building anything.
 
     A dry pass: every run with a tracking file whose card is steady (:func:`is_steady_flight_card`,
     unless ``steady_only`` is False) or, with ``hovers``, a hover card, takes the window
     :func:`build_sphere` would (the steady window, or a hover's whole record) and is checked
-    as the build would check it.  Acoustic data are not needed.  ``thresholds`` go to
+    as the build would check it, for the ``flight_path_angle_reference`` it would have.
+    Acoustic data are not needed.  ``thresholds`` go to
     :func:`check_track`.
 
     Returns one dict per run: run, condition, status ('refused', 'flagged', 'ok', or
     'no window' when :func:`steady_window` finds none), reasons (refusals, or the window's
     error), flags, and the check's metrics.
     """
+    flight_path_angle_reference = resolve_path_angle_reference(flight_path_angle_reference)
     test = NoiseAbatementTest(aircraft, root=root, track_datum=track_datum)
     out = []
     for row in test.reference:
@@ -3089,7 +3178,8 @@ def check_tracks(aircraft, *, root=None, runs=None, steady_only=True, hovers=Fal
                 index_start, index_stop = 0, int(track['time'].size)
             else:
                 undersampled = run_undersampling(test, run, track, max_range_ft=max_propagation_range_ft,
-                                                 min_elevation_deg=min_elevation_deg)
+                                                 min_elevation_deg=min_elevation_deg,
+                                                 flight_path_angle_reference=flight_path_angle_reference)
                 index_start, index_stop, _ = find_steady_window(
                     track, local_fallback=steady_fallback, min_duration_s=min_steady_duration_s,
                     max_array_range=max_array_range_ft, path_sign=card_path_sign(row), tolerances=steady_tolerances,
@@ -3098,7 +3188,8 @@ def check_tracks(aircraft, *, root=None, runs=None, steady_only=True, hovers=Fal
             record.update(status='no window', reasons=str(error))
             out.append(record)
             continue
-        check = run_track_check(test, run, track, index_start, index_stop, hover=hover, **thresholds)
+        check = run_track_check(test, run, track, index_start, index_stop, hover=hover,
+                                flight_path_angle_reference=flight_path_angle_reference, **thresholds)
         if undersampled is not None:
             check.metrics['undersampled_share'] = share = undersampled(index_start, index_stop)
             if share > MAX_UNDERSAMPLED_SHARE:

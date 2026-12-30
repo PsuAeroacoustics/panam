@@ -79,6 +79,15 @@ def load_nc_sphere(filename):
 AZIMUTH_REFERENCES = ('track', 'heading')
 
 
+#: What flight path angle a sphere is filed at, and in whose axes: ``'geometric'``, the flight
+#: path angle of its track in the level frame, or ``'effective'``, the angle its velocity makes
+#: with the plane normal to the force the rotor carries (acceleration plus gravity's reaction),
+#: in axes tilted with that force (:func:`geometry.tilt_directions`).  Without acceleration the
+#: two are the same.  Written as the text attribute ``flight_path_angle_reference`` of a sphere
+#: file and of a database; one without it is geometric.
+PATH_ANGLE_REFERENCES = ('effective', 'geometric')
+
+
 #: Wind speed units a caller may declare for :func:`write_aam_hemisphere_netcdf`'s run
 #: metadata, and their size in m/s.  The unit is stored as declared; it is converted only
 #: to form the airspeed.  No unit is assumed, even where one is known (the 2017 LIDAR
@@ -262,6 +271,38 @@ def _sphere_frame_of(handle, name):
     if value not in SPHERE_FRAMES:
         raise ValueError('{}: sphere_frame must be one of {}, found {!r}'.format(name, SPHERE_FRAMES, value))
     return value
+
+
+@_per_file
+def read_path_angle_reference(filename):
+    """The flight_path_angle_reference of a sphere file (one of :data:`PATH_ANGLE_REFERENCES`);
+    'geometric' when it records none."""
+    with read_dataset(filename) as handle:
+        return _path_angle_reference_of(handle, filename)
+
+
+def _path_angle_reference_of(handle, name):
+    """:func:`read_path_angle_reference` of an open sphere ``handle``; ``name`` labels errors."""
+    if 'flight_path_angle_reference' not in handle.ncattrs():
+        return 'geometric'
+    value = str(handle.getncattr('flight_path_angle_reference')).strip()
+    if value not in PATH_ANGLE_REFERENCES:
+        raise ValueError('{}: flight_path_angle_reference must be one of {}, found {!r}'.format(
+            name, PATH_ANGLE_REFERENCES, value))
+    if value == 'effective' and 'EFFECTIVE_FLIGHT_PATH_ANGLE' not in handle.variables:
+        raise ValueError('{}: flight_path_angle_reference is effective, but the sphere has no '
+                         'EFFECTIVE_FLIGHT_PATH_ANGLE'.format(name))
+    return value
+
+
+@_per_file
+def read_filed_path_angle(filename):
+    """The flight path angle, deg, a database files the sphere at: ``EFFECTIVE_FLIGHT_PATH_ANGLE``
+    of an effective sphere (:data:`PATH_ANGLE_REFERENCES`), else ``FLIGHT_PATH_ANGLE``."""
+    reference = read_path_angle_reference(filename)
+    with read_dataset(filename) as handle:
+        return _read_scalar(handle, 'EFFECTIVE_FLIGHT_PATH_ANGLE' if reference == 'effective'
+                            else 'FLIGHT_PATH_ANGLE')
 
 
 #: The vehicle fields a sphere may carry (PSU-WOPWOP's): each name's key in
@@ -492,6 +533,8 @@ def write_aam_hemisphere_netcdf(
         theta_deg=None,
         speed_knots: float = 0.0,
         flight_path_angle_deg: float = 0.0,
+        effective_flight_path_angle_deg: Optional[float] = None,
+        flight_path_angle_reference: Optional[str] = None,
         radius_ft: Optional[float] = None,
         title: Optional[str] = None,
         BB: float = 1.0,
@@ -547,7 +590,16 @@ def write_aam_hemisphere_netcdf(
         phi_deg: Optional 1D ART phi grid (degrees). Default: -90..90 in 10 degree steps.
         theta_deg: Optional 1D ART theta grid (degrees). Default: 0..180 in 5 degree steps.
         speed_knots: Stored into ``SPEED`` (knots).
-        flight_path_angle_deg: Stored into ``FLIGHT_PATH_ANGLE`` (deg).
+        flight_path_angle_deg: Stored into ``FLIGHT_PATH_ANGLE`` (deg): the angle of the track,
+            whatever the reference below.
+        effective_flight_path_angle_deg: optional effective flight path angle (deg), stored into
+            ``EFFECTIVE_FLIGHT_PATH_ANGLE``, after everything AAM reads.  None writes nothing.
+        flight_path_angle_reference: what the hemisphere is filed by, one of
+            :data:`PATH_ANGLE_REFERENCES`, written as the text attribute of that name.
+            'effective' says its axes are tilted with the force on the rotor
+            (``depropagate_hemisphere``'s ``track_normal``); it needs the effective angle and
+            the 'level' ``sphere_frame``, since AAM and NORAH2 read a sphere by its geometric
+            angle.  None writes nothing, which reads as 'geometric'.
         radius_ft: Optional override for ``RADIUS`` (ft). If None, derived from hemisphere metadata ``r_ref``.
         minimum_level_db: bands below this level are written as the AAM missing
             sentinel rather than as a number. Hemispheres built before
@@ -618,6 +670,17 @@ def write_aam_hemisphere_netcdf(
             AZIMUTH_REFERENCES, azimuth_reference))
     if sphere_frame not in SPHERE_FRAMES:
         raise ValueError('sphere_frame must be one of {}, not {!r}'.format(SPHERE_FRAMES, sphere_frame))
+    if flight_path_angle_reference is not None and flight_path_angle_reference not in PATH_ANGLE_REFERENCES:
+        raise ValueError('flight_path_angle_reference must be one of {}, not {!r}'.format(
+            PATH_ANGLE_REFERENCES, flight_path_angle_reference))
+    if flight_path_angle_reference == 'effective':
+        if effective_flight_path_angle_deg is None or not np.isfinite(effective_flight_path_angle_deg):
+            raise ValueError("flight_path_angle_reference 'effective' needs a finite "
+                             'effective_flight_path_angle_deg')
+        if sphere_frame != 'level':
+            raise ValueError("a sphere filed at the effective flight path angle is in the 'level' sphere_frame, "
+                             'its vertical along the force on the rotor; AAM\'s flight_path frame takes a '
+                             'geometric one')
     if float(doppler_shift_removed) not in (0.0, 1.0):
         raise ValueError('doppler_shift_removed must be 0 or 1, not {!r}'.format(doppler_shift_removed))
     xyz = np.asarray(xyz_ft, dtype=np.float32).ravel()
@@ -710,7 +773,7 @@ def write_aam_hemisphere_netcdf(
     amplitude_to_write[~np.isfinite(amplitude_to_write)] = missing_sentinel
 
     extra = {}
-    reserved = set(AAM_VARIABLE_ORDER) | {'MASTTILT'} | {name for name, _, _ in RUN_METADATA_VARIABLES}
+    reserved = set(AAM_VARIABLE_ORDER) | {'MASTTILT', 'EFFECTIVE_FLIGHT_PATH_ANGLE'} | {name for name, _, _ in RUN_METADATA_VARIABLES}
     for name, (values, unit) in (extra_variables or {}).items():
         if name in reserved:
             raise ValueError('extra variable {!r} would replace a sphere variable'.format(name))
@@ -811,6 +874,12 @@ def write_aam_hemisphere_netcdf(
             ds.sphere_type = sphere_type
         if azimuth_reference is not None:
             ds.azimuth_reference = azimuth_reference
+        if flight_path_angle_reference is not None:
+            ds.flight_path_angle_reference = flight_path_angle_reference
+        if effective_flight_path_angle_deg is not None:
+            variable = ds.createVariable('EFFECTIVE_FLIGHT_PATH_ANGLE', 'f8')
+            variable.assignValue(float(effective_flight_path_angle_deg))
+            variable.unit = _scalar_unit('DEGREE')
         if metadata is not None:
             # Doubles, not the legacy scalars' float: a density or a weight is worth its digits.
             # An unknown is left out rather than written as NaN, which read_run_metadata

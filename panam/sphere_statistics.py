@@ -31,6 +31,7 @@ from panam.gridding import _sample_hemisphere_levels, nearest_sample_distance_de
 from panam.sphere_io import (AAM_DEFAULT_PHI_DEG, AAM_DEFAULT_THETA_DEG, band_index, missing_level_sentinel,
                              write_aam_hemisphere_netcdf, _azimuth_reference_of, _doppler_shift_removed_of,
                              _read_scalar, _sphere_frame_of, _sphere_type_of, _run_metadata_of,
+                             _path_angle_reference_of,
                              RUN_METADATA_VARIABLES)
 from panam.lambert_plots import plot_lambert_ea
 from panam.spectra import dBAw, power_to_db
@@ -67,6 +68,8 @@ def _read_handle(handle, name, missing):
         radius_ft=scalar('RADIUS', float('nan')),
         speed_knots=scalar('SPEED', float('nan')),
         flight_path_angle_deg=scalar('FLIGHT_PATH_ANGLE', float('nan')),
+        effective_flight_path_angle_deg=scalar('EFFECTIVE_FLIGHT_PATH_ANGLE', float('nan')),
+        flight_path_angle_reference=_path_angle_reference_of(handle, name),
         weight_lb=weight,
         doppler_shift_removed=doppler,
         azimuth_reference=reference,
@@ -89,7 +92,9 @@ def read_sphere(source, missing='no_data'):
     Returns:
         dict with ``phi_deg``, ``theta_deg`` (deg, ART), ``frequency_hz`` (Hz),
         ``levels_db`` (dB, shaped (phi, theta, frequency)), ``radius_ft`` (ft),
-        ``speed_knots`` (kt), ``flight_path_angle_deg`` (deg), ``weight_lb`` (lb, the
+        ``speed_knots`` (kt), ``flight_path_angle_deg`` and ``effective_flight_path_angle_deg``
+        (deg, the latter NaN when absent), ``flight_path_angle_reference`` (one of
+        :data:`sphere_io.PATH_ANGLE_REFERENCES`), ``weight_lb`` (lb, the
         sum of EMPTY_WEIGHT, FUEL_WEIGHT and LOAD_WEIGHT), ``doppler_shift_removed``
         (0, 1, or None when absent), ``azimuth_reference`` and ``sphere_frame`` (str, or
         None when absent) and ``name``.
@@ -124,6 +129,14 @@ def _check_spread(spheres, key, tolerance, label, units):
             ', '.join('{} ({} {})'.format(s['name'], s[key], units) for s in spheres)))
 
 
+def filed_path_angle(sphere):
+    """The flight path angle (deg) a :func:`read_sphere` dict is filed at: its effective angle
+    when its ``flight_path_angle_reference`` is 'effective', else its geometric one."""
+    if sphere.get('flight_path_angle_reference', 'geometric') == 'effective':
+        return sphere['effective_flight_path_angle_deg']
+    return sphere['flight_path_angle_deg']
+
+
 def average_spheres(paths_or_datasets, min_runs=1, missing='no_data', speed_tolerance_knots=0.0,
                     flight_path_angle_tolerance_deg=np.inf):
     """Energy-average AAM spheres of repeat runs, cell by cell.
@@ -136,8 +149,9 @@ def average_spheres(paths_or_datasets, min_runs=1, missing='no_data', speed_tole
     Every file must share PHI, THETA, FREQUENCY, RADIUS, the azimuth reference (a
     file without one is 'track') and DOPPLER_SHIFT_REMOVED (a file without it is 0).
     The SPEED values may spread (largest minus smallest) by ``speed_tolerance_knots``,
-    and the FLIGHT_PATH_ANGLE values by ``flight_path_angle_tolerance_deg``.  A file
-    without SPEED, or without FLIGHT_PATH_ANGLE when that tolerance is finite, is
+    and the flight path angles they are filed at (:func:`filed_path_angle`) by
+    ``flight_path_angle_tolerance_deg``; one ``flight_path_angle_reference`` is required.  A
+    file without SPEED, or without the angle when that tolerance is finite, is
     refused when there are several.  The result carries the mean SPEED, FLIGHT_PATH_ANGLE and weight of the
     runs.
 
@@ -148,7 +162,7 @@ def average_spheres(paths_or_datasets, min_runs=1, missing='no_data', speed_tole
         missing: how a -999 cell reads; see :func:`read_sphere` (default 'no_data').
         speed_tolerance_knots: largest spread of SPEED between the files, kt
             (default 0: the same to float32).
-        flight_path_angle_tolerance_deg: largest spread of FLIGHT_PATH_ANGLE between
+        flight_path_angle_tolerance_deg: largest spread of the filed angle between
             the files, deg (default inf: not checked).
 
     Returns:
@@ -173,8 +187,13 @@ def average_spheres(paths_or_datasets, min_runs=1, missing='no_data', speed_tole
             raise ValueError('{} has RADIUS {} ft, {} has {} ft'.format(
                 sphere['name'], sphere['radius_ft'], first['name'], first['radius_ft']))
     _check_spread(spheres, 'speed_knots', speed_tolerance_knots, 'SPEED', 'kt')
-    _check_spread(spheres, 'flight_path_angle_deg', flight_path_angle_tolerance_deg,
-                  'FLIGHT_PATH_ANGLE', 'deg')
+    path_references = [s.get('flight_path_angle_reference', 'geometric') for s in spheres]
+    if len(set(path_references)) > 1:
+        raise ValueError('flight_path_angle_reference differs between the spheres: {}'.format(
+            ', '.join('{} ({})'.format(s['name'], r) for s, r in zip(spheres, path_references))))
+    _check_spread([dict(s, filed=filed_path_angle(s)) for s in spheres], 'filed',
+                  flight_path_angle_tolerance_deg,
+                  'EFFECTIVE_FLIGHT_PATH_ANGLE' if path_references[0] == 'effective' else 'FLIGHT_PATH_ANGLE', 'deg')
     references = [s['azimuth_reference'] for s in spheres]
     if len({'track' if r is None else r for r in references}) > 1:
         raise ValueError('azimuth_reference differs between the spheres: {}'.format(
@@ -227,6 +246,9 @@ def average_spheres(paths_or_datasets, min_runs=1, missing='no_data', speed_tole
         radius_ft=first['radius_ft'],
         speed_knots=float(np.mean([s['speed_knots'] for s in spheres])),
         flight_path_angle_deg=float(np.mean([s['flight_path_angle_deg'] for s in spheres])),
+        effective_flight_path_angle_deg=float(np.mean([s.get('effective_flight_path_angle_deg', np.nan)
+                                                       for s in spheres])),
+        flight_path_angle_reference=path_references[0],
         weight_lb=float(np.mean([s['weight_lb'] for s in spheres])),
         doppler_shift_removed=flags[0] if flags else None,
         azimuth_reference=labeled[0] if labeled else None,
@@ -255,6 +277,14 @@ def _mean_run_metadata(runs):
     return out
 
 
+def _path_angle_keywords(average):
+    """The writer's effective angle and reference for an average, none where its runs had none."""
+    effective = average.get('effective_flight_path_angle_deg', float('nan'))
+    reference = average.get('flight_path_angle_reference', 'geometric')
+    return dict(effective_flight_path_angle_deg=effective if np.isfinite(effective) else None,
+                flight_path_angle_reference=reference if reference == 'effective' else None)
+
+
 def write_averaged_sphere(filename, average, title=None, overwrite=True):
     """Write an :func:`average_spheres` result as an AAM sphere file.
 
@@ -279,6 +309,7 @@ def write_averaged_sphere(filename, average, title=None, overwrite=True):
         phi_deg=average['phi_deg'], theta_deg=average['theta_deg'],
         radius_ft=average['radius_ft'], speed_knots=average['speed_knots'],
         flight_path_angle_deg=average['flight_path_angle_deg'],
+        **_path_angle_keywords(average),
         empty_weight_lb=average['weight_lb'], fuel_weight_lb=0.0, load_weight_lb=0.0,
         doppler_shift_removed=average['doppler_shift_removed'] or 0,
         azimuth_reference=average['azimuth_reference'],

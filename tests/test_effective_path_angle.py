@@ -7,13 +7,22 @@ that follow the force and files the sphere at the effective angle, as NICEOPS re
 'geometric' is the level sphere at the track's angle, as every sphere before.
 """
 
+import os
+import subprocess
+import warnings
 
 import numpy as np
 import pytest
+from netCDF4 import Dataset
 
 from panam import flight_acoustics as fa
 from panam import geometry
+from panam import noise_abatement_2017 as na
+from panam import sphere_io
+from panam import sphere_statistics
 from panam import synthesis
+from panam.gridding import undersampled_share
+import sphere_helpers
 
 G = 9.80665 / 0.3048                    # ft/s^2
 
@@ -213,3 +222,288 @@ def test_synthesis_reads_a_tilted_hemisphere_in_its_own_axes():
     off = (right['bands_db'] - wrong['bands_db'])[0][:, np.nanargmax(right['path_elevation_deg'][0])]
     # Below, the tilted axes are read 12 deg ahead: 8 sin 12 = 1.7 dB louder.
     assert np.mean(off) == pytest.approx(8.0 * np.sin(np.arctan(7.0 / G)), abs=0.5)
+
+
+# --- the window -----------------------------------------------------------------------------
+
+def _maneuver(along=0.0, across=0.0, climb_deg=0.0, speed_kt=90.0, duration=10.0, rate=50.0):
+    """A loaded track along +x with constant accelerations (ft/s^2) along and to port of it."""
+    time = np.arange(int(duration * rate)) / rate
+    s = time - time.mean()
+    speed = speed_kt * fa.KNOT_MPS / 0.3048
+    vx, vy = speed + along * s, across * s
+    vz = np.full(time.size, speed * np.tan(np.radians(climb_deg)))
+    x, y, z = (np.cumsum(v) / rate for v in (vx, vy, vz))
+    return dict(time=time, x=x - x.mean(), y=y - y.mean(), z=500.0 + z - z.mean(), vx=vx, vy=vy, vz_up=vz,
+                fpa_deg=np.degrees(np.arctan2(vz, np.hypot(vx, vy))), ground_speed_knots=np.hypot(vx, vy) / speed * speed_kt,
+                heading=np.full(time.size, 270.0), roll=np.zeros(time.size))
+
+
+def test_speeding_up_raises_the_effective_angle_and_slowing_down_lowers_it():
+    for along in (1.3, -1.3):
+        track = _maneuver(along, climb_deg=-6.0)
+        force = na.window_force(track, 0, track['time'].size)
+        np.testing.assert_allclose(force, [along, 0.0, G], atol=1e-9)
+        expected = np.degrees(np.arcsin(np.dot([np.cos(np.radians(-6.0)), 0.0, np.sin(np.radians(-6.0))],
+                                               force / np.linalg.norm(force))))
+        effective = na.effective_path_angle(track, 0, track['time'].size)
+        assert effective == pytest.approx(expected, abs=1e-9)
+        assert np.sign(effective + 6.0) == np.sign(along)
+
+
+def test_the_undersampled_share_is_judged_in_the_same_axes():
+    """The share of the window comes from the directions as the sphere files them."""
+    track = _maneuver(1.0, across=6.0)
+    mics = np.column_stack((np.zeros(5), np.linspace(-300.0, 300.0, 5), np.zeros(5)))
+    window = (0, track['time'].size)
+    source = np.column_stack([track[k][::10] for k in ('x', 'y', 'z')])
+    velocity = np.column_stack([track[k][::10] for k in ('vx', 'vy', 'vz_up')])
+    azimuth, elevation, distance, _, _ = geometry.hemigen(track['time'][::10], source, velocity, mics, 1100.0)
+    kept = (distance <= 2000.0) & (elevation >= 2.0)
+    tilted = geometry.tilt_directions(azimuth, elevation, na.window_force(track, *window), velocity)
+    share = na.window_undersampled_share(track, *window, mics)
+    assert share == undersampled_share(tilted[1][kept], tilted[0][kept])
+    level = na.window_undersampled_share(track, *window, mics, flight_path_angle_reference='geometric')
+    assert level == undersampled_share(elevation[kept], azimuth[kept])
+    assert share != level
+
+
+# --- the sphere build -------------------------------------------------------------------------
+
+def _archive(root, along=1.3, across=0.0):
+    """The synthetic archive, its pass accelerating by ``along`` and ``across`` (to port), ft/s^2."""
+    from test_noise_abatement_2017 import _archive as archive, _write_csv
+    archive(root)
+    base = root / 'AS350B3'
+    s = np.arange(500) / 50.0 - 5.0
+    vx, vy = 150.0 + along * s, across * s
+    _write_csv(base / 'AS350B3_AC_Data' / '289108AC.csv',
+               ['utcsec', 'x', 'y', 'z', 'vx', 'vy', 'vz', 'VGk', 'roll', 'heading'],
+               [[105.0 + s[i], 150.0 * s[i] + 0.5 * along * s[i] ** 2, 0.5 * across * s[i] ** 2, 300.0, vx[i], vy[i], 0.0,
+                 np.hypot(vx[i], vy[i]) * 0.3048 / fa.KNOT_MPS, 0.0, 90.0] for i in range(500)])
+    return na.NoiseAbatementTest('AS350B3', root=str(root))
+
+
+def _build(test, path, reference=None, **options):
+    return na.build_sphere(test, '289108', str(path), board_correction='flat', flight_path_angle_reference=reference,
+                           samples_path=str(path) + '.npz', **options)
+
+
+@pytest.fixture(scope='module')
+def builds(tmp_path_factory):
+    root = tmp_path_factory.mktemp('accelerating')
+    test = _archive(root)
+    records = {name: _build(test, root / (name + '.nc'), name, **options)
+               for name, options in (('effective', dict(norah2_directory=str(root / 'hem_effective'))),
+                                     ('geometric', dict(norah2_directory=str(root / 'hem_geometric'))))}
+    return test, root, records
+
+
+def test_a_sphere_carries_both_angles_and_says_which_files_it(builds):
+    _, root, records = builds
+    expected = np.degrees(np.arctan(1.3 / G))
+    record = records['effective']
+    assert record['flight_path_angle_reference'] == 'effective'
+    assert record['effective_path_angle_deg'] == pytest.approx(expected, abs=1e-6)
+    assert record['flight_path_angle_deg'] == pytest.approx(0.0, abs=1e-9)
+    path = record['output']
+    assert sphere_io.read_path_angle_reference(path) == 'effective'
+    assert sphere_io.read_filed_path_angle(path) == record['effective_path_angle_deg']
+    assert float(np.ravel(fa.load_nc_sphere(path)[6])[0]) == pytest.approx(0.0, abs=1e-6)
+    # Everything AAM reads comes first, in its order.
+    with Dataset(path) as handle:
+        names = list(handle.variables)
+    assert tuple(names[:len(sphere_io.AAM_VARIABLE_ORDER)]) == sphere_io.AAM_VARIABLE_ORDER
+    assert 'its sphere is filed at an effective' in record['track_flags']
+
+
+def test_the_samples_are_filed_in_the_tilted_axes(builds):
+    test, root, _ = builds
+    effective, geometric = (np.load(str(root / (name + '.nc.npz'))) for name in ('effective', 'geometric'))
+    np.testing.assert_array_equal(effective['bands_db'], geometric['bands_db'])
+    tilt = np.degrees(np.arctan(1.3 / G))
+    # Straight below in the level axes, the tilt's angle ahead of below in the tilted ones.
+    lowest = np.argmax(geometric['elevation_deg'])
+    assert geometric['elevation_deg'][lowest] > 89.0
+    moved = _angle_between(effective['azimuth_deg'][lowest], effective['elevation_deg'][lowest],
+                           geometric['azimuth_deg'][lowest], geometric['elevation_deg'][lowest])
+    assert float(moved) == pytest.approx(tilt, abs=0.05)
+    assert abs(effective['azimuth_deg'][lowest] - 180.0) < 30.0
+
+
+def test_a_geometric_build_is_the_one_before(builds, monkeypatch, tmp_path):
+    """No normal goes to the depropagation, the file says nothing new and the settings are those
+    of a build before the option, so --skip-unchanged keeps its spheres."""
+    test, _, records = builds
+    path = records['geometric']['output']
+    with Dataset(path) as handle:
+        assert 'flight_path_angle_reference' not in handle.ncattrs()
+        assert 'EFFECTIVE_FLIGHT_PATH_ANGLE' not in handle.variables
+        assert 'flight_path_angle_reference' not in handle.getncattr('panam_settings')
+    assert sphere_io.read_path_angle_reference(path) == 'geometric'
+    assert records['geometric']['settings_sha256'] != records['effective']['settings_sha256']
+    seen = []
+
+    def capture(**kwargs):
+        seen.append(kwargs['track_normal'])
+        raise RuntimeError('captured')
+    monkeypatch.setattr(na.fa, 'depropagate_hemisphere', capture)
+    for options in (dict(reference='geometric'), dict(sphere_frame='flight_path'), dict(nose_from_heading=True),
+                    dict()):
+        with pytest.raises((RuntimeError, ValueError), match='captured|true_heading'):
+            _build(test, tmp_path / 'x.nc', **options)
+    assert seen[:2] == [None, None]
+    np.testing.assert_allclose(seen[-1], [1.3, 0.0, G], atol=1e-6)
+
+
+def test_the_norah2_file_is_level_whatever_the_sphere_is_filed_by(builds):
+    _, _, records = builds
+    effective, geometric = (open(records[name]['norah2_output']).read() for name in ('effective', 'geometric'))
+    assert effective == geometric
+
+
+def test_an_effective_sphere_is_level_framed_only(builds, tmp_path):
+    test = builds[0]
+    for options, message in ((dict(reference='effective', sphere_frame='flight_path'), "AAM's flight_path"),
+                             (dict(reference='airspeed'), 'must be one of')):
+        with pytest.raises(ValueError, match=message):
+            _build(test, tmp_path / 'x.nc', **options)
+    hemisphere = sphere_helpers.minimal_hemisphere()
+    common = dict(mode='third_octave', radius_ft=100.0, flight_path_angle_reference='effective')
+    with pytest.raises(ValueError, match='needs a finite'):
+        fa.write_aam_hemisphere_netcdf(str(tmp_path / 'x.nc'), hemisphere, sphere_frame='level', **common)
+    with pytest.raises(ValueError, match="'level' sphere_frame"):
+        fa.write_aam_hemisphere_netcdf(str(tmp_path / 'x.nc'), hemisphere, effective_flight_path_angle_deg=1.0, **common)
+
+
+def test_the_level_frame_s_tools_refuse_a_tilted_sphere(builds, tmp_path):
+    from tools import aam_sphere_set
+    from tools.sphere_to_norah2 import sphere_to_norah2
+    _, _, records = builds
+    path = records['effective']['output']
+    with pytest.raises(ValueError, match='filed at its effective flight path angle'):
+        sphere_to_norah2(path, str(tmp_path / 'x.hem'), measurement_atmosphere=fa.Atmosphere())
+    for name, rules in (('effective', {'tilted'}), ('geometric', set())):
+        folder = tmp_path / name
+        folder.mkdir()
+        (folder / 'RO-44001.nc').write_bytes(open(records[name]['output'], 'rb').read())
+        findings = aam_sphere_set.check_set(aam_sphere_set.read_set([folder]))
+        assert {f.rule for f in findings if f.severity == 'error'} == rules
+
+
+# --- the database ---------------------------------------------------------------------------------
+
+def _folder(directory, spheres):
+    """Uniform spheres of (kt, geometric deg, effective deg or None, dB) beside a vehicle.cfg."""
+    directory.mkdir()
+    (directory / 'vehicle.cfg').write_text(sphere_helpers.VEHICLE_CFG)
+    for i, (speed, angle, effective, level) in enumerate(spheres):
+        hemisphere = sphere_helpers.minimal_hemisphere()
+        hemisphere['third_octave']['bands_db'] += level
+        filed = {} if effective is None else dict(effective_flight_path_angle_deg=effective,
+                                                  flight_path_angle_reference='effective')
+        fa.write_aam_hemisphere_netcdf(str(directory / f'X{101 + i}.nc'), hemisphere, mode='third_octave',
+                                       radius_ft=100.0, speed_knots=speed, flight_path_angle_deg=angle, title='t',
+                                       sphere_frame='level', azimuth_reference='track', **filed)
+    return directory
+
+
+def _database(directory, path, **options):
+    with warnings.catch_warnings():
+        warnings.simplefilter('ignore')
+        fa.build_empirical_database(str(directory), str(path), load_factors=None, **options)
+    with Dataset(str(path)) as handle:
+        return (handle.flight_path_angle_reference,
+                {(str(g.source_sphere), str(g.condition_origin), round(float(g['flight_path_angle'][0]), 6))
+                 for g in handle.groups.values()})
+
+
+def test_the_database_files_at_the_effective_angle(tmp_path):
+    """The condition, the hover source and the level conditions repeated at the extended angles all
+    go by the filed angle: X101 is level by its track and 4 deg by its force, X102 the reverse."""
+    spheres = [(40.0, 0.5, 4.0, 0.0), (60.0, -4.0, 0.25, 3.0), (90.0, -6.0, -6.0, 6.0)]
+    reference, groups = _database(_folder(tmp_path / 'e', spheres), tmp_path / 'e.nod',
+                                  extended_flight_path_angles=[-20.0, 20.0])
+    assert reference == 'effective'
+    assert {g for g in groups if g[1] == 'measured'} == {
+        ('X101.nc', 'measured', 4.0), ('X102.nc', 'measured', 0.25), ('X103.nc', 'measured', -6.0)}
+    assert {g[0] for g in groups if g[1] != 'measured'} == {'X102.nc'}
+    reference, groups = _database(_folder(tmp_path / 'g', [(s, a, None, d) for s, a, _, d in spheres]), tmp_path / 'g.nod',
+                                  extended_flight_path_angles=[-20.0, 20.0])
+    assert reference == 'geometric' and ('X101.nc', 'measured', 0.5) in groups
+    assert {g[0] for g in groups if g[1] != 'measured'} == {'X101.nc'}
+
+
+def test_repeats_are_repeats_at_the_filed_angle(tmp_path):
+    same_track = [(60.0, -3.0, -3.0, 0.0), (60.0, -3.0, -1.0, 3.0)]
+    _, groups = _database(_folder(tmp_path / 'a', same_track), tmp_path / 'a.nod')
+    assert {g[2] for g in groups if g[1] == 'measured'} == {-3.0, -1.0}
+    same_filed = _folder(tmp_path / 'b', [(60.0, -3.0, -1.0, 0.0), (60.0, -1.5, -1.0, 3.0)])
+    with pytest.raises(ValueError, match='same flight condition'):
+        _database(same_filed, tmp_path / 'b.nod')
+    _, groups = _database(same_filed, tmp_path / 'b.nod', merge_repeats=True)
+    assert {g for g in groups if g[1] == 'measured'} == {('X101.nc\nX102.nc', 'measured', -1.0)}
+    paths = [str(same_filed / name) for name in ('X101.nc', 'X102.nc')]
+    average = sphere_statistics.average_spheres(paths)
+    sphere_statistics.write_averaged_sphere(str(tmp_path / 'mean.nc'), average)
+    assert sphere_io.read_filed_path_angle(str(tmp_path / 'mean.nc')) == -1.0
+    assert float(fa.load_nc_sphere(str(tmp_path / 'mean.nc'))[6]) == -2.25
+    with pytest.raises(ValueError, match='flight_path_angle_reference differs'):
+        sphere_statistics.average_spheres([paths[0], str(_folder(tmp_path / 'c', [(60.0, -1.0, None, 0.0)]) / 'X101.nc')])
+
+
+def test_a_mix_of_references_is_refused_but_a_hover_has_neither(tmp_path):
+    with pytest.raises(ValueError, match='flight_path_angle_reference differs between the sources'):
+        _database(_folder(tmp_path / 'mixed', [(60.0, 0.0, 1.0, 0.0), (80.0, -3.0, None, 0.0)]), tmp_path / 'm.nod')
+    assert not (tmp_path / 'm.nod').exists()
+    reference, _ = _database(_folder(tmp_path / 'hover', [(0.0, 0.0, None, 0.0), (80.0, -3.0, -2.0, 0.0)]),
+                             tmp_path / 'h.nod')
+    assert reference == 'effective'
+    with pytest.raises(ValueError, match="make a 'level' database"):
+        _database(tmp_path / 'hover', tmp_path / 'f.nod', database_frame='flight_path')
+
+
+# --- NICEOPS ------------------------------------------------------------------------------------------
+
+NICEOPS, NICEOPS_SKIP = sphere_helpers.niceops()
+
+
+@pytest.mark.skipif(NICEOPS is None, reason=NICEOPS_SKIP)
+@pytest.mark.parametrize('along, across, climb', [(1.2, 0.0, 0.0), (-1.2, 0.0, -6.0), (0.5, 5.0, 4.0)])
+def test_niceops_states_agree_on_the_effective_angle(tmp_path, along, across, climb):
+    """The window's angle, axes and all, is what NICEOPS gives the same track: the mean of its
+    states' effective angle (fpa_e) and its states' normal."""
+    track = _maneuver(along, across, climb)
+    window = slice(0, track['time'].size)
+    header = ('utcsec,time,lat,lon,alt,x,y,z,heading,pitch,roll,vx,vxk,vy,vyk,vz,vzk,V,VG,Vk,VGk,ax,ay,az,'
+              'Uatt,Upos,Uvel')
+    rows = []
+    for i in range(0, track['time'].size, 5):
+        t, x, y, z, vx, vy, vz = (track[k][i] for k in ('time', 'x', 'y', 'z', 'vx', 'vy', 'vz_up'))
+        rows.append([t, t, np.nan, np.nan, np.nan, x, y, z, 90.0, 0.0, 0.0, vx, 0.0, vy, 0.0, vz, 0.0, vx, vx, 0.0, 0.0,
+                     along, across, 0.0, 0.0, 0.0, 0.0])
+    (tmp_path / 'track.csv').write_text(header + '\n' + ''.join(','.join('{:.9f}'.format(v) for v in row) + '\n'
+                                                               for row in rows))
+    _database(_folder(tmp_path / 's', [(60.0, 0.0, 0.0, 0.0), (90.0, -6.0, -6.0, 0.0)]), tmp_path / 'd.nod')
+    result = subprocess.run([NICEOPS, '-d', str(tmp_path / 'd.nod'), '-t', str(tmp_path / 'track.csv'), '-o',
+                             str(tmp_path / 'out.csv'), '-S', str(tmp_path / 'state.csv'), '--speed_reference', 'ground',
+                             '--no-ground_effect', '--humidity', '70', '-l', 'run.log'],
+                            cwd=tmp_path, capture_output=True, text=True, timeout=300)
+    assert result.returncode == 0, (tmp_path / 'run.log').read_text()[-2000:] + result.stderr
+    states = np.genfromtxt(str(tmp_path / 'state.csv'), delimiter=',', names=True)
+    # In a turn the mean of the states' angles is 0.04 deg from the angle of the mean velocity.
+    assert np.mean(states['fpa_e']) == pytest.approx(na.effective_path_angle(track, 0, window.stop), abs=0.05)
+    assert np.mean(states['fpa']) == pytest.approx(np.mean(track['fpa_deg']), abs=0.02)
+    force = na.window_force(track, 0, window.stop)
+    np.testing.assert_allclose([np.mean(states[k]) for k in ('nx', 'ny', 'nz')], force / np.linalg.norm(force), atol=1e-4)
+
+
+def test_the_command_line_takes_the_reference(tmp_path, capsys):
+    from tools import noise_abatement_2017 as cli
+    parser = cli.make_parser()
+    for argv, expected in (([], None), (['--flight-path-angle-reference', 'geometric'], 'geometric')):
+        options = cli.build_options(parser.parse_args(['AS350B3', str(tmp_path / 'out'), *argv]))
+        assert options['flight_path_angle_reference'] == expected
+    assert na.resolve_path_angle_reference(None) == 'effective'
+    assert na.resolve_path_angle_reference(None, 'flight_path') == 'geometric'
+    assert not os.path.exists(tmp_path / 'out')
