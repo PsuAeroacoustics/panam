@@ -20,6 +20,8 @@ errors (exit status 1):
   narrowband  OB12 and NB spheres at one center: AAM reads both as NB
   phase       PT spheres of different phase conventions (phase_reference)
   audib       NB spheres of different bandwidths: a deck has one AUDIB bandwidth
+  tilted      a sphere filed at its effective flight path angle, whose axes AAM's are not
+              (flight_path_angle_reference; rebuild it 'geometric')
   index       one file name in two folders (merge them with --merge, which renumbers)
 
 warnings:
@@ -49,7 +51,7 @@ from pathlib import Path
 import numpy as np
 from netCDF4 import Dataset
 
-from panam.sphere_io import read_sphere_type
+from panam.sphere_io import read_path_angle_reference, read_sphere_type
 
 #: The AAM sphere type each type is read as: OB12 and NB are both narrowband to AAM.
 AAM_TYPE = {'BB': 'BB', 'OB12': 'NB', 'NB': 'NB', 'PT': 'PT'}
@@ -81,6 +83,7 @@ class Sphere:
     phase_reference: str = ''
     sound_speed: float = float('nan')
     nb_bandwidth: float = float('nan')
+    path_angle_reference: str = 'geometric'
 
     @property
     def aam_type(self):
@@ -116,6 +119,7 @@ def read_sphere(path):
     if match is None:
         return None
     kind = read_sphere_type(str(path))
+    reference = read_path_angle_reference(str(path))
     with Dataset(str(path)) as handle:
         attributes = handle.ncattrs()
         nb = float(handle.getncattr('nb_bandwidth_Hz')) if 'nb_bandwidth_Hz' in attributes else float('nan')
@@ -132,7 +136,7 @@ def read_sphere(path):
             phase_reference=str(handle.getncattr('phase_reference')) if 'phase_reference' in attributes else '',
             sound_speed=float(handle.getncattr('speed_of_sound_m_s')) if 'speed_of_sound_m_s' in attributes
             else float('nan'),
-            nb_bandwidth=nb)
+            nb_bandwidth=nb, path_angle_reference=reference)
 
 
 def read_set(folders):
@@ -172,6 +176,9 @@ def check_set(spheres, speed_gap_kt=20.0, angle_gap_deg=5.0):
             if not np.allclose(sphere.xyz, np.round(sphere.xyz), rtol=0.0, atol=1e-4):
                 add('error', 'center', '{}: XYZ {} ft is not whole feet; AAM takes the center as whole '
                     'feet (give sphereXYZ)'.format(sphere.path.name, sphere.xyz.tolist()), sphere)
+            if sphere.path_angle_reference == 'effective':
+                add('error', 'tilted', '{}: filed at its effective flight path angle, in axes tilted with the force '
+                    'on the rotor; AAM takes the geometric one'.format(sphere.path.name), sphere)
             if not sphere.full and abs(sphere.angle) > ANGLE_TOLERANCE_DEG:
                 add('warning', 'hemisphere', '{}: a lower hemisphere at a flight path angle of {:g} deg; '
                     'part of the ground lies above it (hemisphere = \'full\')'.format(sphere.path.name, sphere.angle),

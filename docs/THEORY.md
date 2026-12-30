@@ -230,9 +230,32 @@ $$
 
 with $\Psi = \operatorname{atan2}(v_y, v_x)$ the track direction, or the inertial heading for a
 hover and under `azimuth_reference='heading'`. This "UMAPR" convention puts 180° ahead, 90° to
-starboard and 0° aft. There is no tip-path-plane tilt. In steady flight NICEOPS's sphere frame
-coincides with it, because its tip-path-plane normal is the load-factor direction, which is
-vertical when the aircraft does not accelerate.
+starboard and 0° aft. In flight that does not accelerate NICEOPS's sphere axes coincide with these,
+because their up is the load-factor direction, which is then vertical. A run that does accelerate is
+filed in the tilted axes below.
+
+**Axes tilted with the acceleration.** To first order the tip path plane, which the noise turns
+with, is normal to the force the rotor carries, and an acceleration tilts that force. Under
+`flight_path_angle_reference='effective'`, `build_sphere`'s default, a run's samples are therefore
+filed about
+
+$$
+\hat{\mathbf{n}} = \frac{\bar{\mathbf{a}}/g + \hat{\mathbf{z}}}{|\bar{\mathbf{a}}/g + \hat{\mathbf{z}}|},
+$$
+
+with $\bar{\mathbf{a}}$ the slope of a line fitted to each component of the ground velocity over the
+steady window (`window_force`; drag is left out). The sphere's up is $\hat{\mathbf{n}}$, its nose
+the velocity projected into the plane normal to $\hat{\mathbf{n}}$ (the heading at the velocity's
+climb angle, under `azimuth_reference='heading'`), and its starboard square to both
+(`tilt_directions`; `depropagate_hemisphere`'s `track_normal`). $e$ and $\psi$ are then measured in
+these axes: a slowing aircraft's are pitched nose-up, a speeding one's nose-down, and a turning
+one's are banked. NICEOPS reads a sphere in the same axes, from its track's own acceleration, at the
+effective flight path angle (§3.4). One $\hat{\mathbf{n}}$ serves the whole window, so what the
+acceleration does within it is averaged. Only the filing turns: ranges, absorption, Doppler, the
+ground and the elevation floor stay on the level geometry. The tilted lower hemisphere takes in
+directions up to the tilt above the horizontal on one side, which nothing hears and the gridding
+extrapolates, and loses as many on the other; the coverage by distance (§6.3) says which. A hover
+is filed level, and with `'geometric'` every run is.
 
 The AAM/NORAH2 ("ART") sphere angles are $\theta$ from the nose and $\phi$ from straight down,
 positive to starboard [10] (`art2umapr`):
@@ -276,6 +299,11 @@ attribute `sphere_frame`.
 - A sphere that records no frame is taken as level, with a warning; AAM's own are flight-path,
   so a build from them says `sphere_frame='flight_path'`.
 - The NORAH2 converter pitches a flight-path sphere to level as well.
+- NORAH2 and AAM read a file at its geometric flight path angle and know nothing of the
+  acceleration, so their files are level (or flight-path) and geometric: a build that also writes
+  `.hem` files grids the run a second time in level axes for them, the NORAH2 converter and the AAM
+  sphere set refuse a sphere filed at the effective angle, and the database builder refuses
+  `database_frame='flight_path'` with one.
 - At hover the rule is the same: a synthesized hover written at $\pm 12°$ is pitched by that
   angle, and AAM pitches it back by the track's.
 
@@ -307,15 +335,38 @@ off by default, also under the wind ray model.
 
 ### 3.4 Steady segments
 
-`steady_window` gives each run its longest steady segment, and `flight_condition` labels it with
-the segment's mean ground speed and mean flight path angle. The reference values are the medians
+`steady_window` gives each run its longest steady segment that the array hears from enough
+directions, and `flight_condition` labels it with the segment's mean ground speed and mean flight
+path angle. The reference values are the medians
 of ground speed and flight path angle over the half of the record nearest (in slant distance) the
 run's reference point, the track-frame origin. With the defaults, a sample is steady when it lies
 within 4 kt and 2° of them, its roll is within 5°, and its heading changes by less than 1.5°/s;
 gaps of 2 s or less are closed, and the segment must last at least 8 s (`steady_window`'s
-keyword arguments, and `--min-steady-duration-s` for the last). A hover
+keyword arguments, and `--min-steady-duration-s` for the last).
+
+A run often holds several such segments, and the longest may be the run-in, a mile or two out,
+heard only from a few shallow directions ahead. Each segment is therefore judged by its geometry
+(`window_undersampled_share`): straight lines from its track points to the ground boards the sphere
+is built from, within the build's range and elevation limits, give the emission directions it would
+sample, and the share $s$ of the window $|\phi| \le 60^\circ$, $30^\circ \le \theta \le 150^\circ$ farther than 30°
+from all of them is what would be extrapolated. The longest segment with $s \le 0.25$ is taken; with
+none, the one with the least $s$. The built sphere is judged again by the samples it was gridded
+from, and refused when $s > 0.25$ (`--max-undersampled-share`). A hover
 (`nose_from_heading=True`) uses the whole record, with the nose along the heading and no Doppler or
 convective term.
+
+The segment's label is its geometric mean flight path angle $\gamma$ and, beside it, its
+**effective** one. A segment is steady only within its tolerances, and an acceleration $\mathbf{a}$
+inside them tilts the force the rotor carries, and with it the inflow, as a different path angle
+would. `effective_path_angle` is the angle of the mean velocity $\bar{\mathbf{v}}$ above the plane
+normal to that force (drag left out),
+$\gamma_e = \arcsin\left(\bar{\mathbf{v}}\cdot(\bar{\mathbf{a}} + g\hat{\mathbf{z}}) / (|\bar{\mathbf{v}}|\,|\bar{\mathbf{a}} + g\hat{\mathbf{z}}|)\right) \approx \gamma + \dot V/g$,
+with $\bar{\mathbf{a}}$ the slope of a line fitted to the velocity: speeding up raises it, slowing
+lowers it. NICEOPS reads a database at this angle by default. A sphere built with
+`flight_path_angle_reference='effective'` (the default) is filed at $\gamma_e$, in the axes of §3.2,
+and one built with `'geometric'` at $\gamma$ in level axes, whose label is then off by
+$\gamma_e - \gamma$ where NICEOPS reads it. The file keeps both angles. `check_track` records
+$\gamma_e$ and flags a difference over 2° either way.
 
 ## 4. Ground and receiver models
 
@@ -570,10 +621,12 @@ range still apply to the straight-line distance.
 PANAM does not trace rays itself. `refracted_rays.external_ray_model` calls NICEOPS's
 `niceops_ray_geometry` through the run's measured atmosphere, and takes from it the launch angle,
 the travel time, the ray-tube spreading range, the arc length, and the geometry the plate sees at
-the ray's arrival. The ray physics is in the NICEOPS theory document. A sample is then filed at
-its launch angle rather than the straight-line elevation, at the straight line's azimuth. The
-absorption coefficient stays uniform along the ray. `refracted_rays.straight_ray_model` gives the
-straight-line answer in the same form. Without a ray model (`ray_model=None`, the default) the
+the ray's arrival. The ray physics is in the NICEOPS theory document. The spreading range is held
+to 10 dB over the arc length (`MAX_DEFOCUSING_DB`): where the profile's gradient changes between
+layers a tube's cross section has no limit, and the sound field does not follow it. A sample is
+then filed at its launch angle rather than the straight-line elevation, at the straight line's
+azimuth. The absorption coefficient stays uniform along the ray. `refracted_rays.straight_ray_model`
+gives the straight-line answer in the same form. Without a ray model (`ray_model=None`, the default) the
 paths are straight lines. The 2017 release's ray model is in
 [`database_build.md`](database_build.md#the-2017-release-settings).
 
@@ -854,6 +907,13 @@ reference sphere's own grid) bilinearly in power, renormalized by the interpolat
 measured cells (`write_aam_hemisphere_netcdf`, through `_sample_hemisphere_levels`). Cells with
 zero power count as measured; NaN cells do not.
 
+**Distance to the nearest sample.** The gridding of §6.2 reaches 60° in elevation, and `aspect`
+times that in azimuth, so a finite level may have been carried a long way. Each sphere built from
+flight data stores, per cell and band, the angle on the sphere to the nearest sample that holds the
+band (`SAMPLE_DISTANCE`; `nearest_sample_distance_deg`), with no aspect in it. A database records a
+cell farther than 20° from any sample as unmeasured (`coverage` 0; `coverage_reach_deg`), and
+keeps its level.
+
 **Missing values.** In the gridded hemisphere, $-\infty$ is measured with no energy (every
 sample in reach gated) and NaN is unmeasured (no sample in reach, or only capped ones). How
 these states are written to the sphere file (−999) and to the database (`coverage` 0) is in
@@ -863,6 +923,13 @@ For plots, spheres are drawn in the azimuthal equal-area projection centered on 
 [38] (`lambert_ea`, `lambert_lon`): $x = q\sin\lambda$, $y = q\cos\lambda$, with
 $q = 2\sin[(90^\circ - e)/2]$ and $\lambda = 180^\circ - \psi$, a view from above with the nose up
 and starboard to the right.
+
+**Transients.** Before the gridding, a sample is left out when it stands more than 10 dB out of
+its own microphone's line across the spectrum (`transient_samples`, `transient_rise_db`): the median
+over the bands of its excess over the median of the five samples either side. The samples next to it
+that stand out by more than half that go with it. Depropagated samples
+carry no spreading, so along one line they follow the directivity alone, which does not rise so far
+in every band for a moment; a pressure step on a channel does.
 
 ### 6.4 Node statistics
 
@@ -904,15 +971,20 @@ in §6.3.
 Each sphere is labeled by advance ratio, flight path angle and thrust coefficient:
 
 $$
-\mu = \frac{0.514444\,V}{V_\mathrm{tip}}, \qquad \gamma = \bar{\gamma}_\mathrm{track}, \qquad
+\mu = \frac{0.514444\,V}{V_\mathrm{tip}}, \qquad \gamma = \gamma_e \text{ or } \bar{\gamma}_\mathrm{track}, \qquad
 C_T = n_z\,C_W, \qquad C_W = \frac{W}{\rho\,\pi R_\mathrm{mr}^2 V_\mathrm{tip}^2},
 $$
 
-with $V$ the segment's mean **ground** speed in knots, $\gamma$ its mean flight path angle, and
+with $V$ the segment's mean **ground** speed in knots, $\gamma$ the flight path angle its sphere is
+filed at (`filed_path_angle`: the effective one of §3.4 when the file says so, else the mean of the
+track's), and
 $W$ ($g$ times the vehicle file's mass), $\rho$, $R_\mathrm{mr}$ and $V_\mathrm{tip}$ the vehicle
 file's nominal values. The run's own thrust coefficient, from its weight and air density, and its
 air-referenced advance ratio, when a wind was given, are recorded as metadata but do not label the
-sphere.
+sphere. The root attribute `flight_path_angle_reference` says which angle a database's conditions
+are at; spheres filed at different ones are refused together, except a hover, whose two are equal.
+Everything below that says flight path angle, the repeats, the level-flight tolerance of the hover
+source and the extended angles, means the filed one.
 
 NICEOPS takes one sphere per condition, so `build_empirical_database` refuses two spheres at one
 speed and flight path angle (to 1e-9 kt and deg). With `merge_repeats=True` it energy-averages
@@ -1598,9 +1670,9 @@ same module until another module is named. A script is named by its path. Tests 
 | §2.1 Short-time spectra | `spectra.spectrogram`, `frame_length`, `psd`, `psd_welch`, `overall_SPL`, `level_history` | `test_acoustics.py`, `test_generate_hemisphere.py` |
 | §2.2 Bands | `spectra.third_octave_band_edges`, `third_octave_band_levels`, `tone_aware_band_power` (`return_parts`), `hann_power`, `depropagation.depropagate_hemisphere` (`decompose_tonal`), `noise_abatement_2017.build_sphere` (`tone_split`), `panam.acoustics.filters.third_octave_filter_bank` | `test_third_octave_band_edges.py`, `test_third_octave_band_levels.py`, `test_band_selection.py`, `test_tone_aware_band_power.py`, `test_generate_hemisphere.py`, `test_noise_abatement_2017.py`, `test_third_octave_filter_bank.py` |
 | §2.3 A-weighting | `spectra.dBAw` | `test_acoustics.py` |
-| §3.1–3.2 Geometry | `geometry.hemigen`, `art2umapr`, `pitch_art_directions`; `gridding.repitch_art_levels`; `noise_abatement_2017.local_east_north_ft`, `east_north_to_frame`, `frame_bearing_deg` | `test_lambert_geometry.py`, `test_hemisphere_geometry_accuracy.py`, `test_azimuth_reference.py`, `test_track_check.py`, `test_sphere_frame.py` |
+| §3.1–3.2 Geometry | `geometry.hemigen`, `art2umapr`, `pitch_art_directions`, `tilt_directions`; `depropagation.depropagate_hemisphere` (`track_normal`); `gridding.repitch_art_levels`; `noise_abatement_2017.local_east_north_ft`, `east_north_to_frame`, `frame_bearing_deg`, `window_force` | `test_lambert_geometry.py`, `test_hemisphere_geometry_accuracy.py`, `test_azimuth_reference.py`, `test_track_check.py`, `test_sphere_frame.py`, `test_effective_path_angle.py` |
 | §3.3 Doppler | `depropagation.depropagate_hemisphere` (`remove_doppler`, `air_relative_doppler`) | `test_generate_hemisphere.py`, `test_tone_aware_band_power.py`, `test_refracted_rays.py` |
-| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `flight_condition` | `test_noise_abatement_2017.py` |
+| §3.4 Steady segments | `noise_abatement_2017.steady_window`, `window_undersampled_share`, `flight_condition`, `effective_path_angle`; `gridding.undersampled_share` | `test_noise_abatement_2017.py`, `test_sample_coverage.py`, `test_track_check.py`, `test_effective_path_angle.py` |
 | §4.1 Impedance | `ground_plane.surface_admittance` | `test_ground_validation.py` |
 | §4.2 Reflection coefficient | `ground_effect.spherical_reflection_coefficient` | `test_reflection_coefficient.py` |
 | §4.3 `ega()` | `ground_effect.ega` | `test_ega.py` |
@@ -1614,9 +1686,9 @@ same module until another module is named. A script is named by its path. Tests 
 | §5.5 Forward synthesis | `synthesis.synthesize_band_histories`, `_bin_band_absorption_db`, `doppler_shift_band_power`, `measured_band_histories`, `leave_mics_out`, `residual_statistics`; `gridding.interpolate_hemisphere_power` | `test_synthesis.py` |
 | §6.1 Fixed radius | `gridding.shepIDW`, `shepIDW_weights`, `shepIDW_apply`, `geometry.geodist` | `test_shep_idw.py`, `test_no_data.py`, `test_hemisphere_geometry_accuracy.py` |
 | §6.2 Adaptive radius | `gridding.adaptive_idw_weights`, `ADAPTIVE_INTERPOLATION` | `test_adaptive_interpolation.py`, `test_hemisphere_geometry_accuracy.py` |
-| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py` |
+| §6.3 Output grids | `sphere_io.write_aam_hemisphere_netcdf`, `gridding._sample_hemisphere_levels`, `interpolate_hemisphere_power`, `sphere_io.mask_missing_levels`, `geometry.lambert_ea`, `lambert_lon`; `gridding.nearest_sample_distance_deg`, `transient_samples`, `sphere_statistics.sample_distance_variable`, `database._near_samples` | `test_write_aam_hemisphere_netcdf.py`, `test_hemisphere_sampling.py`, `test_no_data.py`, `test_lambert_geometry.py`, `test_sample_coverage.py` |
 | §6.4 Node statistics | `sphere_statistics.node_statistics`, `idw_weight_matrix`, `node_statistics_variables`; `depropagation.depropagate_hemisphere` (`return_statistics`), `noise_abatement_2017.build_sphere` (`node_statistics`) | `test_node_statistics.py`, `test_noise_abatement_2017.py` |
-| §7.1–7.2 Condition, EAA | `database.build_empirical_database`, `read_vehicle_data`, `add_sphere_group`, `extract_SPL`, `spla_and_eaa_from_spectrum`, `_finite_sphere_levels`, `_measured_bins`; repeat runs: `_group_repeat_conditions`, `_extract_condition_SPL`, `_merged_run_metadata` | `test_spla_and_eaa.py`, `test_database_provenance.py`, `test_vehicle_data.py`, `test_merge_repeats.py` |
+| §7.1–7.2 Condition, EAA | `sphere_statistics.filed_path_angle`; `database.build_empirical_database`, `read_vehicle_data`, `add_sphere_group`, `extract_SPL`, `spla_and_eaa_from_spectrum`, `_finite_sphere_levels`, `_measured_bins`; repeat runs: `_group_repeat_conditions`, `_extract_condition_SPL`, `_merged_run_metadata` | `test_spla_and_eaa.py`, `test_database_provenance.py`, `test_vehicle_data.py`, `test_merge_repeats.py` |
 | §7.3 Load factor | `database.add_sphere_group` | `test_load_factor_scaling.py`, `test_write_aam_hemisphere_netcdf.py` |
 | §7.4 Hover | `database.average_fore_and_aft`, `_fore_aft_measured`, `_synthesized_hover_sphere`, `_hover_source_index`, `_hover_flight_path_angles` | `test_hover_averaging.py`, `test_sphere_completion_integration.py`, `test_empirical_database_hover_selection.py`, `test_database_provenance.py`, `test_norah2_import.py` |
 | §7.5 Completion | `database.mirror_phi_to_upper_surface`, `_complete_sphere_with_coverage` | `test_mirror_phi.py`, `test_sphere_completion_integration.py` |

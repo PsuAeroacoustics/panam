@@ -19,6 +19,29 @@ from collections import defaultdict
 from panam import build_recipe
 from panam import flight_acoustics as fa
 from panam import noise_abatement_2017 as na
+from panam.sphere_io import PATH_ANGLE_REFERENCES
+
+
+def _float_or_none(value):
+    """argparse type: a number, or none."""
+    if value.strip().lower() == 'none':
+        return None
+    try:
+        return float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError('{!r} is neither a number nor none'.format(value))
+
+
+def _steady_tolerance(value):
+    """argparse type for NAME=VALUE, a tolerance of the steady window."""
+    name, separator, number = value.partition('=')
+    if not separator or name.strip() not in na.STEADY_TOLERANCES:
+        raise argparse.ArgumentTypeError('{!r} is not NAME=VALUE with NAME one of {}'.format(
+            value, ', '.join(na.STEADY_TOLERANCES)))
+    try:
+        return name.strip(), float(number)
+    except ValueError:
+        raise argparse.ArgumentTypeError('{!r} is not a number'.format(number))
 
 
 def _interpolation_setting(value):
@@ -89,6 +112,11 @@ def make_parser():
                         help="'track' (the default for flight) measures each sphere's azimuth from the ground track; "
                              "'heading' from the tracked INS heading, with Doppler and depropagation "
                              'still on the ground velocity.  Written to every sphere and so to the database')
+    parser.add_argument('--flight-path-angle-reference', choices=PATH_ANGLE_REFERENCES, default=None,
+                        help="what the spheres are filed by: 'effective', the flight path angle corrected for the "
+                             "window's acceleration, in axes tilted with the force on the rotor, or 'geometric', the "
+                             "track's angle in level axes, for AAM and NORAH2 (default: effective, or geometric with "
+                             '--sphere-frame flight_path)')
     parser.add_argument('--sphere-frame', choices=('level', 'flight_path'), default='level',
                         help="the frame each sphere is filed in: level (default; PANAM's and the "
                              "database's) or flight_path (AAM's, pitched by the run's flight path angle, "
@@ -254,6 +282,17 @@ def make_parser():
                         help='where the steady window, judged about the run\'s median nearest the array, '
                              'finds none, take the longest stretch steady about its own condition on the '
                              'card\'s climb or descent (the 2019 climb cards; default off)')
+    parser.add_argument('--steady-tolerance', dest='steady_tolerances', action='append', default=None,
+                        type=_steady_tolerance, metavar='NAME=VALUE',
+                        help='a tolerance of the steady window other than its default, one of {}; repeatable '
+                             '(e.g. roll_tolerance_deg=8)'.format(', '.join(na.STEADY_TOLERANCES)))
+    parser.add_argument('--max-undersampled-share', type=_float_or_none, default=na.MAX_UNDERSAMPLED_SHARE,
+                        metavar='SHARE',
+                        help='refuse a sphere with more than this share of the window that sets a pass\'s exposure '
+                             'over 30 deg from any sample; none builds it whatever the share (default %(default)s)')
+    parser.add_argument('--transient-rise-db', type=_float_or_none, default=10.0, metavar='DB',
+                        help='leave out samples that stand this far out of their microphone\'s line across the '
+                             'spectrum; none keeps them (default %(default)s)')
     parser.add_argument('--node-statistics', action='store_true',
                         help='also write N_SAMPLES and AMPLITUDE_STD (dB), the samples behind each '
                              'gridded node and their weighted level spread, to every sphere (default off)')
@@ -303,9 +342,12 @@ def build_options(args):
         tone_aware=args.tone_aware or args.tone_split,
         tone_split=args.tone_split,
         node_statistics=args.node_statistics,
-        sphere_frame=args.sphere_frame,
+        sphere_frame=args.sphere_frame, flight_path_angle_reference=args.flight_path_angle_reference,
         track_datum=args.track_datum,
         steady_fallback=args.steady_fallback,
+        steady_tolerances=dict(args.steady_tolerances) if args.steady_tolerances else None,
+        max_undersampled_share=args.max_undersampled_share,
+        transient_rise_db=args.transient_rise_db,
         skip_existing=args.skip_existing, skip_unchanged=args.skip_unchanged, jobs=args.jobs)
 
 
@@ -370,7 +412,11 @@ def _run_command(parser, args, options):
                                  min_steady_duration_s=options['min_steady_duration_s'],
                                  min_height_ft=options['min_height_above_array_ft'],
                                  track_datum=options['track_datum'],
-                                 steady_fallback=options['steady_fallback'])
+                                 steady_fallback=options['steady_fallback'],
+                                 steady_tolerances=options['steady_tolerances'],
+                                 max_propagation_range_ft=options['max_propagation_range_ft'],
+                                 min_elevation_deg=options['min_elevation_deg'],
+                                 flight_path_angle_reference=options['flight_path_angle_reference'])
         for record in checks:
             record['aircraft'] = aircraft
             if record['status'] != 'ok':

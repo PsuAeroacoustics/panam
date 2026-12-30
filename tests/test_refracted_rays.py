@@ -309,6 +309,21 @@ def test_external_model_parses_a_tracer_and_rebuilds_the_geometry(tmp_path, monk
     assert model.description == 'niceops_ray_geometry stratified point profile.csv'
 
 
+def test_a_ray_tube_without_limit_is_held_to_ten_decibels(tmp_path):
+    """Where a profile's gradient jumps, a tube's spreading range has no limit."""
+    tracer = _fake_tracer(tmp_path)
+    script = tracer.read_text()
+    # The tracer's range column: twice the path for the nearer source, twenty times for the other.
+    tracer.write_text(script.replace("repr(ground), repr(r), repr(r),", "repr(ground), repr(r * (2 if ground < 700 else 20)), repr(r),"))
+    assert tracer.read_text() != script
+    (tmp_path / 'profile.csv').write_text('z_ft,T_C,RH\n0,15,50\n')
+    got = rr.external_ray_model(str(tracer), str(tmp_path / 'profile.csv'))(
+        np.array([[-500.0, 0.0, 300.0], [-900.0, 0.0, 300.0]]), np.zeros((1, 3)))
+    np.testing.assert_allclose(20.0 * np.log10(got['spreading_range'] / got['path_length'])[:, 0],
+                               [20.0 * np.log10(2.0), rr.MAX_DEFOCUSING_DB])
+    assert got['valid'].all()
+
+
 def test_external_model_runs_a_tracer_given_by_relative_path(tmp_path, monkeypatch):
     """The tracer runs in a scratch directory, so a relative path to it must
     not be resolved from there."""
