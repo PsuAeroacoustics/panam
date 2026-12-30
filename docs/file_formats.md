@@ -52,6 +52,11 @@ Attributes: `title`; `sphere_frame`, the frame `PHI` and `THETA` are filed in: `
 `level` (`build_sphere`'s; PANAM's, NICEOPS's and NORAH2's). A reader takes a sphere without it
 as `level`, with a warning ([THEORY §3.2](THEORY.md#32-directions)). And when known
 `azimuth_reference` (`track` or `heading`; a reader takes a sphere without it as `track`).
+`flight_path_angle_reference`, `effective` or `geometric` (a reader takes a sphere without it as
+`geometric`): the flight path angle the sphere is filed at. An `effective` sphere also has the f8
+scalar `EFFECTIVE_FLIGHT_PATH_ANGLE` (DEGREE) after `AMPLITUDE`, and its `PHI` and `THETA` are about
+axes tilted with the run's acceleration; `FLIGHT_PATH_ANGLE` is the track's in every file
+([database build](database_build.md#the-flight-path-angle-reference)).
 A sphere's type is its `sphere_type` attribute (`BB`, `OB12`, `NB` or `PT`, PSU-WOPWOP's), which
 must agree with the AAM flags; a sphere without it is typed by the flags, and one with neither is
 `BB` ([PSU-WOPWOP spheres](#psu-wopwop-spheres)).
@@ -95,6 +100,14 @@ file does not say which it is. The provenance stamp hashes the averaging setting
 `missing` and the speed and flight path angle tolerances) and names the averaged runs in
 `panam_inputs`. `write_aam_hemisphere_netcdf` writes such variables through
 its `extra_variables` argument and levels already on the ART grid through `art_levels`.
+
+**Distance to the nearest sample.** Every sphere `noise_abatement_2017.build_sphere` writes
+carries `SAMPLE_DISTANCE` (f4 (`PHI`, `THETA`, `FREQUENCY`), DEGREE) after the variables above:
+the angle on the sphere from each cell to the nearest depropagated sample that holds the band,
+180 where none does ([THEORY §6.3](THEORY.md#63-output-grids-and-coverage)). In a flight-path
+sphere it is in that frame, as the levels are. AAM and NICEOPS do not read it; the database
+builder takes `coverage` from it, and counts a sphere without one as measured wherever it has a
+level.
 
 **Node statistics.** `noise_abatement_2017.build_sphere(node_statistics=True)` (CLI
 `--node-statistics`; default off) adds two optional variables after everything else, in the
@@ -186,6 +199,7 @@ Attributes:
 | `speed_reference` | `ground` or `air`: what the advance ratio and flight path angle are taken against; by default the spheres' own (PSU-WOPWOP's say `air`), else `ground` |
 | `band_type` | the bands of the spheres: `third_octave` (BB), `twelfth_octave` (OB12), `narrowband` (NB) or `pure_tone` (PT) |
 | `azimuth_reference` | `track` or `heading` (see [the heading frame](database_build.md#the-heading-frame)); always written |
+| `flight_path_angle_reference` | `effective` or `geometric`: what the groups' `flight_path_angle` is, and whether their directions are about axes tilted with the acceleration ([database build](database_build.md#the-flight-path-angle-reference)). A database without it is `geometric` |
 | `sphere_frame` | `level` (the default: flight-path spheres are pitched to level as they are read), or `flight_path` (`database_frame='flight_path'`: kept in AAM's frame, theta from the velocity). NICEOPS reads both from the version that reads `flight_path` on, and refuses any other value |
 | `build_temperature_K`, `build_pressure_kPa`, `build_relative_humidity_percent` | the atmosphere the EAA was computed in (default 293.15 K, 101.325 kPa, 20%) |
 | `hover_correction` | when one was applied: its `description`, or `applied` |
@@ -479,8 +493,8 @@ which the writers keep; a reader may rely on them.
    and `coherence_tonal_fraction` within [0, 1], one per band of the spectra.
 8. **C1.** `database_version`, when present, is an integer from 0 to
    `DATABASE_FORMAT_VERSION`.
-9. **C2.** `speed_reference`, `azimuth_reference` and `sphere_frame`, when present, take the values listed
-   above.
+9. **C2.** `speed_reference`, `azimuth_reference`, `sphere_frame` and `flight_path_angle_reference`,
+   when present, take the values listed above.
 10. **C3.** A group with `amplitude` has its band centers, in the group or shared at the
    root. A group's own `phi`, `theta` or `frequency` equals the shared one at the root.
 11. **C4.** `amplitude` is over (`PHI`, `THETA`, `frequency`), with PHI × THETA = channels and
@@ -616,7 +630,7 @@ states:
 | gridded hemisphere (`depropagate_hemisphere`) | finite dB | -inf | NaN |
 | AAM sphere file | finite dB (-999 if below -100 dB) | -999 | -999 |
 | after reading (`mask_missing_levels`) | finite dB | -inf | -inf |
-| database `amplitude` / `coverage` | finite / 1 | -inf / 0 | -inf / 0 |
+| database `amplitude` / `coverage` | finite / 1, or 0 far from any sample | -inf / 0 | -inf / 0 |
 
 **Sphere file.** The writer stores -999 (`AAM_MISSING_LEVEL`) in a band when the direction
 is unmeasured (under half of its interpolation weight comes from measured cells), when the
@@ -635,7 +649,9 @@ that cell's average; with `missing='no_energy'` it is -inf, a run with zero powe
 `mask_missing_levels` reads it. NaN on disk is always no data.
 
 **Database.** A `coverage` cell is 1 only where its band level and its direction's EAA were
-finite in the source sphere. It is 0 for cells that were gated, masked or below the -100 dB
+finite in the source sphere, within 20 deg of a sample that held the band when the sphere
+says how far that is (`SAMPLE_DISTANCE`; `coverage_reach_deg`, `--coverage-reach`). A cell
+farther out keeps its level, which was carried there from other directions. Coverage is 0 for cells that were gated, masked or below the -100 dB
 floor (all -999 in the sphere file), for the mirrored upper surface, for hover cells whose
 fore/aft partner was unmeasured, and for NORAH2 NOVALUE cells, including filled ones.
 Without spectra, a channel is 1 only if every band is measured; the variable's
@@ -750,6 +766,8 @@ a time axis whose units are not `seconds since <time_origin>`.
   `AMPLITUDE_SD_DB`, and that they follow the AAM variables.
 - `tests/test_node_statistics.py` and `tests/test_noise_abatement_2017.py` pin `N_SAMPLES` and
   `AMPLITUDE_STD`, and that a sphere built without them is unchanged.
+- `tests/test_sample_coverage.py` pins `SAMPLE_DISTANCE`, and that it changes a database's
+  `coverage` and no level.
 - `tests/test_write_aam_hemisphere_netcdf.py` pins the AAM variable order, the -999
   sentinel, the masking conventions read back, and the root vehicle fields.
 - `tests/test_provenance.py` pins the provenance stamp: a stable hash for equal settings,

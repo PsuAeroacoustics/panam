@@ -25,6 +25,7 @@ azi_step = 2.0                          # deg
 elv_step = 2.0                          # deg
 track_check = false                     # the shipped database predates the check
 azimuth_reference = "track"
+flight_path_angle_reference = "geometric"   # as every sphere of the release was filed
 reference_directory = "${b407_legacy_spheres}"   # the output grid: the legacy spheres'
 ray_profiles = "${b407_ray_profiles}"            # refracted rays; straight lines without a profile
 

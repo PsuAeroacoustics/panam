@@ -6,6 +6,10 @@ is the sphere and NORAH2 writers' front end to it (``docs/THEORY.md`` section 6.
 :func:`repitch_art_levels` refiles an ART sphere's levels in a frame pitched from its own
 (section 3.2: AAM's flight-path frame to the level one).
 
+What the samples cover: :func:`nearest_sample_distance_deg` is how far a direction is from the
+nearest sample, and :func:`undersampled_share` how much of the window that matters is far from
+any (section 6.3).  :func:`transient_samples` finds samples that are not sound (section 6.4).
+
 Scattered samples onto grid nodes: :func:`adaptive_idw_weights` chooses each node's
 radius from the microphones around it; :func:`shepIDW`, :func:`shepIDW_weights` and
 :func:`shepIDW_apply` use a fixed radius (sections 6.1-6.2).  Levels are interpolated
@@ -15,8 +19,9 @@ in energy.  Angles are in degrees.
 import numpy as np
 import scipy.sparse as sparse
 from scipy.interpolate import RegularGridInterpolator
+from scipy.spatial import cKDTree
 
-from panam.geometry import pitch_art_directions
+from panam.geometry import art2umapr, pitch_art_directions
 
 
 def interpolate_hemisphere_power(levels_db, elv_grid_deg, azi_grid_deg, azi_q_deg, elv_q_deg):
@@ -261,6 +266,96 @@ def _sample_hemisphere_levels(hemisphere, mode, azi_q_deg, elv_q_deg, minimum_le
         levels_db[levels_db < float(minimum_level_db)] = -np.inf
 
     return frequency_hz, levels_db
+
+
+# What the scattered samples cover.
+
+#: The window of an ART sphere that sets a pass's exposure: |phi| to 60 deg, theta 30 to 150 deg.
+#: Outside it the levels reach the ground from far away, or not at all.
+WINDOW_PHI_DEG = 60.0
+WINDOW_THETA_DEG = (30.0, 150.0)
+
+#: A direction farther than this (deg) from every sample is extrapolated, not measured.
+UNDERSAMPLED_DISTANCE_DEG = 30.0
+
+
+def _unit_vectors(elv_deg, azi_deg):
+    e, a = np.deg2rad(np.asarray(elv_deg, dtype=float)), np.deg2rad(np.asarray(azi_deg, dtype=float))
+    return np.stack((np.cos(e) * np.cos(a), np.cos(e) * np.sin(a), np.sin(e)), axis=-1)
+
+
+def nearest_sample_distance_deg(elv_deg, azi_deg, sample_elv_deg, sample_azi_deg):
+    """Angle (deg) from each direction to the nearest sample; 180 everywhere without samples.
+
+    The true angle on the sphere, not the distance :func:`adaptive_idw_weights` weighs by,
+    which divides the azimuth part by ``aspect``: at aspect 5 a node takes samples up to five
+    times ``max_radius_deg`` away in azimuth, so the weights do not say how far a level was
+    borrowed from.  Elevations and azimuths in one frame (UMAPR), deg, the directions of any
+    shape; samples whose elevation is NaN are left out.
+    """
+    directions = _unit_vectors(elv_deg, azi_deg)
+    samples = _unit_vectors(sample_elv_deg, sample_azi_deg).reshape(-1, 3)
+    samples = samples[np.all(np.isfinite(samples), axis=1)]
+    if samples.shape[0] == 0:
+        return np.full(directions.shape[:-1], 180.0)
+    chord = cKDTree(samples).query(directions.reshape(-1, 3))[0]
+    return np.degrees(2.0 * np.arcsin(np.clip(chord / 2.0, 0.0, 1.0))).reshape(directions.shape[:-1])
+
+
+def undersampled_share(sample_elv_deg, sample_azi_deg, distance_deg=UNDERSAMPLED_DISTANCE_DEG):
+    """Share (0 to 1) of the window that matters farther than ``distance_deg`` from every sample.
+
+    The window (:data:`WINDOW_PHI_DEG`, :data:`WINDOW_THETA_DEG`) is taken at every 10 deg of
+    ART phi and 5 deg of theta.  Sample directions are UMAPR, deg.
+    """
+    phi, theta = np.meshgrid(np.arange(-WINDOW_PHI_DEG, WINDOW_PHI_DEG + 1.0, 10.0),
+                             np.arange(WINDOW_THETA_DEG[0], WINDOW_THETA_DEG[1] + 1.0, 5.0))
+    azi, elv = art2umapr(np.radians(phi), np.radians(theta))
+    distance = nearest_sample_distance_deg(np.degrees(elv), np.degrees(azi), sample_elv_deg, sample_azi_deg)
+    return float(np.mean(distance > float(distance_deg)))
+
+
+#: transient_samples: neighbors either side on one microphone's line, and the bands a sample must share with them.
+TRANSIENT_NEIGHBORS = 5
+TRANSIENT_MIN_BANDS = 10
+
+
+def transient_samples(bands_db, rise_db=10.0, neighbors=TRANSIENT_NEIGHBORS, min_bands=TRANSIENT_MIN_BANDS):
+    """Which of one microphone's samples stand out of its own line by more than ``rise_db`` dB.
+
+    ``bands_db`` is (bands, samples), the samples in time order, depropagated (dB at one
+    radius, NaN or -inf where a band is missing).  Such samples carry no spreading, so along
+    one microphone's line they follow the directivity alone, which does not rise 10 dB across
+    the whole spectrum for a moment.  A pressure step on a channel and its recovery do.  A
+    sample is flagged when its excess over the median of the ``neighbors`` samples either
+    side, itself left out, has a median over the bands above ``rise_db``, and with it the
+    samples next to it above half that: analysis windows that hold part of the knock.  A band
+    counts where the sample and at least two of its neighbors hold it, and ``min_bands`` of them
+    are needed.  The rule is per band, not on an overall level, which jumps where the ambient gate
+    drops a loud band.  Returns a bool array over the samples.
+    """
+    levels = np.array(bands_db, dtype=float)
+    levels[~np.isfinite(levels)] = np.nan
+    n_bands, n = levels.shape
+    if n < 2 or n_bands < min_bands:
+        return np.zeros(n, dtype=bool)
+    reach = int(neighbors)
+    padded = np.pad(levels, ((0, 0), (reach, reach)), constant_values=np.nan)
+    around = np.stack([padded[:, reach + k:reach + k + n] for k in range(-reach, reach + 1) if k != 0])
+    judged = np.isfinite(levels) & (np.isfinite(around).sum(axis=0) >= 2)
+    excess = np.where(judged, 0.0, np.nan)
+    if judged.any():
+        excess[judged] = levels[judged] - np.nanmedian(around[:, judged], axis=0)
+    enough = judged.sum(axis=0) >= min_bands
+    rise = np.full(n, -np.inf)
+    if enough.any():
+        rise[enough] = np.nanmedian(excess[:, enough], axis=0)
+    # Each run of samples over half the limit is out if any of them is over the limit.
+    raised = np.concatenate(([False], rise > 0.5 * float(rise_db), [False]))
+    flagged = np.zeros(n, dtype=bool)
+    for start, stop in np.flatnonzero(np.diff(raised)).reshape(-1, 2):
+        flagged[start:stop] = np.max(rise[start:stop]) > float(rise_db)
+    return flagged
 
 
 # Scattered samples to grid nodes: inverse-distance weights.

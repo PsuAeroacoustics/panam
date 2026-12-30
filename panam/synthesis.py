@@ -28,6 +28,7 @@ from panam import ground_plane as gp
 from panam.acoustics import filters as pa_filters
 from panam.acoustics.atmosphere import (Atmosphere, band_absorption_db, check_absorption_profile,
                                         energy_mean_attenuation_db)
+from panam.geometry import tilt_directions
 from panam.unit_conversion import len_conv
 
 __all__ = ['synthesize_band_histories', 'doppler_shift_band_power', 'measured_band_histories',
@@ -35,11 +36,12 @@ __all__ = ['synthesize_band_histories', 'doppler_shift_band_power', 'measured_ba
 
 
 def _track_functions(track):
-    """Position, velocity and nose of a track mapping as functions of time.
+    """Position, velocity, nose and normal of a track mapping as functions of time.
 
     ``track`` holds ``track_time`` (Nt,) s, ``track_position`` (Nt, 3) and
     optionally ``track_velocity`` (Nt, 3) (default: finite differences, as in
-    ``depropagate_hemisphere``) and ``track_nose`` (Nt, 3).  Each is
+    ``depropagate_hemisphere``), ``track_nose`` (Nt, 3) and ``track_normal``
+    ((3,) or (Nt, 3)); the last two are None without them.  Each is
     interpolated linearly and held at the ends.
     """
     time = np.asarray(track['track_time'], dtype=float)
@@ -52,10 +54,12 @@ def _track_functions(track):
     velocity = np.asarray(velocity, dtype=float)
     nose = track.get('track_nose')
     nose = None if nose is None else np.asarray(nose, dtype=float)
+    normal = track.get('track_normal')
+    normal = None if normal is None else np.broadcast_to(np.asarray(normal, dtype=float), position.shape)
 
     def interpolate(values):
-        return lambda t: gp.interp_columns(np.asarray(t, dtype=float), time, values)
-    return time, interpolate(position), interpolate(velocity), None if nose is None else interpolate(nose)
+        return None if values is None else lambda t: gp.interp_columns(np.asarray(t, dtype=float), time, values)
+    return time, interpolate(position), interpolate(velocity), interpolate(nose), interpolate(normal)
 
 
 def _emission_times(position, times, mic, speed_of_sound, ray_model, tol=1e-9, max_iter=50):
@@ -159,9 +163,9 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
             ``azi_grid_deg``, ``elv_grid_deg`` (UMAPR, deg) and
             ``third_octave['bands_db']`` (Nb, Nelv, Nazi), dB re 20 uPa at r_ref.
         track: mapping with ``track_time`` (Nt,) s, ``track_position`` (Nt, 3),
-            and optionally ``track_velocity`` (Nt, 3) length units per second
-            and ``track_nose`` (Nt, 3), as ``depropagate_hemisphere`` takes
-            them (a ``synthetic_flyover.synthesize_pass`` scenario works as is).
+            and optionally ``track_velocity`` (Nt, 3) length units per second,
+            ``track_nose`` (Nt, 3) and ``track_normal`` ((3,) or (Nt, 3)), as
+            ``depropagate_hemisphere`` takes them (a ``synthetic_flyover.synthesize_pass`` scenario works as is).
         mics: (Nmics, 3) microphone positions, length units.
         times: (N,) reception times, s, shared by every microphone.  Default
             ``track_time``.
@@ -211,7 +215,8 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
         dict of ``time`` (N,) s, ``band_centers_hz`` (Nb,) Hz, ``bands_db``
         (Nmics, Nb, N) dB re 20 uPa at the microphones, and per microphone and
         time (Nmics, N): ``emission_time`` s, ``azimuth_deg`` and
-        ``elevation_deg`` (UMAPR, where the hemisphere was read), ``range``
+        ``elevation_deg`` (UMAPR, where the hemisphere was read),
+        ``path_elevation_deg`` (the same direction below the horizontal), ``range``
         (straight distance at emission, length units), ``spreading_range``
         (length units) and ``doppler`` (received over emitted frequency).  A
         band is NaN where the emission time falls outside the track, where the
@@ -242,7 +247,10 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
     mics = np.asarray(mics, dtype=float)
     if mics.ndim != 2 or mics.shape[1] != 3:
         raise ValueError('mics must be shaped (Nmics, 3)')
-    track_time, position, velocity, nose = _track_functions(track)
+    track_time, position, velocity, nose, normal = _track_functions(track)
+    if metadata.get('elevation_from') == 'normal' and normal is None:
+        raise ValueError("the hemisphere is filed in tilted axes (depropagate_hemisphere's track_normal): "
+                         'give the track a track_normal')
     times = track_time.copy() if times is None else np.asarray(times, dtype=float).ravel()
     c = float(speed_of_sound)
 
@@ -261,7 +269,8 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
         absorption_reference = band_absorption(lambda f, method: band_absorption_db(
             r_ref_m, f, atmosphere.temperature, atmosphere.pressure, atmosphere.relative_humidity, method=method))
 
-    fields = ('emission_time', 'azimuth_deg', 'elevation_deg', 'range', 'spreading_range', 'doppler')
+    fields = ('emission_time', 'azimuth_deg', 'elevation_deg', 'path_elevation_deg', 'range',
+              'spreading_range', 'doppler')
     out = {key: np.full((mics.shape[0], times.size), np.nan) for key in fields}
     out['bands_db'] = np.full((mics.shape[0], centers.size, times.size), np.nan)
     for im, mic in enumerate(mics):
@@ -296,8 +305,16 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
             elif air_relative_doppler:
                 raise ValueError('air_relative_doppler needs a ray model that returns emission_direction')
 
+        path_el = el
+        if normal is not None:
+            az, el = (angle[:, 0] for angle in tilt_directions(
+                az[:, None], el[:, None], normal(t_e) * mirror, v_g,
+                None if nose is None else nose(t_e) * mirror))
+
+        # A direction the tilted axes put above their plane reads the mirror image, as every
+        # reader of a hemisphere does.
         power, covered = fa.interpolate_hemisphere_power(levels, sphere['elv_grid_deg'], sphere['azi_grid_deg'],
-                                                         az, el)
+                                                         az, np.abs(el) if normal is not None else el)
         power = np.where(covered, power, np.nan).T                       # (Nb, N) at r_ref
         if doppler_shift:
             power = doppler_shift_band_power(power, centers, doppler)
@@ -314,7 +331,7 @@ def synthesize_band_histories(sphere, track, mics, *, times=None, speed_of_sound
             power = power * 10.0 ** (-(delta - absorption_reference[:, None]) / 10.0)
         power = np.where(valid[None, :], power, np.nan)
         out['bands_db'][im] = fa.power_to_db(power)
-        for key, value in zip(fields, (t_e, az, el, r, spread, doppler)):
+        for key, value in zip(fields, (t_e, az, el, path_el, r, spread, doppler)):
             out[key][im] = np.where(valid, value, np.nan)
     out['time'] = times
     out['band_centers_hz'] = centers
@@ -462,8 +479,8 @@ def leave_mics_out(mic_locations, pressure, time, track_time, track_position, tr
     ``absorption_band_method``, ``absorption_profile``; with
     ``third_octave_method='fft'``, whose bins were corrected one by one, the
     band absorption is the bins' mean, ``absorption_per_bin``), Doppler convention
-    (``remove_doppler``, ``air_relative_doppler``), ``flip_y_for_geometry``
-    and ``track_nose``; frames the depropagation would have dropped
+    (``remove_doppler``, ``air_relative_doppler``), ``flip_y_for_geometry``,
+    ``track_nose`` and ``track_normal``; frames the depropagation would have dropped
     (``min_elevation_deg``, ``max_range`` with ``rim_range``) are left out of
     the comparison.  The held-out microphones' bands are measured as the
     depropagation forms them (``third_octave_method``, ``tone_aware``) and
@@ -521,7 +538,7 @@ def leave_mics_out(mic_locations, pressure, time, track_time, track_position, tr
                                                  'ambient_percentile', 'band_snr_gate_db', 'third_octave_method')}
     measurement['tone_aware'] = bool(setting['tone_aware'])
     track = dict(track_time=track_time, track_position=track_position, track_velocity=track_velocity,
-                 track_nose=setting['track_nose'])
+                 track_nose=setting['track_nose'], track_normal=setting['track_normal'])
 
     folds, residuals, band_centers = [], [], None
     for group in held_out:
@@ -550,7 +567,7 @@ def leave_mics_out(mic_locations, pressure, time, track_time, track_position, tr
             mic_response = None if response is None else (lambda _, bands, offset, im=im: response(im, bands, offset))
             synthesized = synthesize_band_histories(hemisphere, track, mic_locations[im][None, :], times=frames,
                                                     receiver_response_db=mic_response, **synthesis)
-            keep = fa.range_cap_mask(synthesized['elevation_deg'][0], synthesized['range'][0],
+            keep = fa.range_cap_mask(synthesized['path_elevation_deg'][0], synthesized['range'][0],
                                      float(setting['min_elevation_deg']), setting['max_range'], setting['rim_range'])
             predicted = np.where(keep[None, :], synthesized['bands_db'][0], np.nan)
             with np.errstate(invalid='ignore'):

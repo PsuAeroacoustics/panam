@@ -17,6 +17,7 @@ from panam.acoustics.atmosphere import Atmosphere, BAND_ABSORPTION_METHODS
 from panam import cli
 from panam import directional_coherence
 from panam import flight_acoustics
+from panam.database import COVERAGE_REACH_DEG
 from panam.geometry import SPHERE_FRAMES
 from panam.sphere_io import SPHERE_TYPES
 
@@ -120,6 +121,10 @@ def make_parser():
                         help="the frame the database files its spheres in: level, pitching flight-path "
                              "spheres to it, or flight_path, keeping them in AAM's frame for a NICEOPS that "
                              'reads it (default %(default)s)')
+    parser.add_argument('--coverage-reach', dest='coverage_reach_deg', type=float, default=COVERAGE_REACH_DEG,
+                        metavar='DEG',
+                        help="record a cell as measured in the database's coverage only within this angle, deg, of a "
+                             "sample, by the sphere's SAMPLE_DISTANCE (default %(default)s)")
     parser.add_argument('--floor-masking', choices=('auto', 'minimum', 'off'), default='auto',
                         help="how cells at a sphere's floor are read: auto, as no energy where the sphere "
                              "records its floor (PSU-WOPWOP's floor_level_dB); minimum, taking each "
@@ -206,6 +211,7 @@ def build_options(args):
         floor_masking=args.floor_masking,
         database_frame=args.database_frame,
         thrust_from=args.thrust_from,
+        coverage_reach_deg=args.coverage_reach_deg,
         sphere_levels_lossless=None if args.sphere_levels_lossless is None else args.sphere_levels_lossless == 'yes',
     )
     if args.fixed_load_factor:

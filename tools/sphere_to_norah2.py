@@ -20,7 +20,7 @@ from panam.acoustics.atmosphere import Atmosphere, BAND_ABSORPTION_METHODS
 from panam import flight_acoustics as fa
 from panam.geometry import SPHERE_FRAMES
 from panam.gridding import repitch_art_levels
-from panam.sphere_io import read_sphere_frame
+from panam.sphere_io import read_path_angle_reference, read_sphere_frame
 
 
 def sphere_levels_on_norah2_grid(amplitude_db, phi_deg, theta_deg):
@@ -132,6 +132,11 @@ def sphere_to_norah2(sphere_filename, hem_filename, *, measurement_atmosphere,
     radius_ft = float(np.ravel(radius)[0])
     if not np.isfinite(radius_ft) or radius_ft <= 0.0:
         raise ValueError(f'{sphere_filename}: RADIUS must be a positive number of feet')
+    if read_path_angle_reference(sphere_filename) == 'effective':
+        raise ValueError(f'{sphere_filename} is filed at its effective flight path angle, in axes tilted with the '
+                         "force on the rotor; NORAH2 reads level hemispheres at the track's angle.  Rebuild it with "
+                         "flight_path_angle_reference='geometric', or let build_sphere write the .hem "
+                         '(norah2_directory)')
     if sphere_frame is None:
         sphere_frame = read_sphere_frame(sphere_filename) or 'level'
     if sphere_frame not in SPHERE_FRAMES:

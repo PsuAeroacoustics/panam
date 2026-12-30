@@ -71,7 +71,8 @@ def test_every_option_maps_to_its_keyword(tmp_path):
         '--sphere', 'b.nc', '--exclude', 'c*.nc', '--absorption-band-method', 'arp5534',
         '--merge-repeats', '--merge-speed-tolerance', '1.5', '--coherence', str(record_path),
         '--sphere-type', 'OB12', '--ignore-sphere-center', '--sphere-levels-lossless', 'yes',
-        '--floor-masking', 'minimum', '--database-frame', 'flight_path', '--thrust-from', 'sphere'])
+        '--floor-masking', 'minimum', '--database-frame', 'flight_path', '--thrust-from', 'sphere',
+        '--coverage-reach', '12'])
     options = script.build_options(args)
     coherence = options.pop('coherence')
     assert (coherence.scale_hz_deg, coherence.exponent, coherence.source) == (700.0, 1.8, 'cli')
@@ -85,7 +86,8 @@ def test_every_option_maps_to_its_keyword(tmp_path):
                            spheres=['a.nc', 'b.nc'], exclude=['c*.nc'], absorption_band_method='arp5534',
                            merge_repeats=True, merge_speed_tolerance=1.5, sphere_type='OB12',
                            ignore_sphere_center=True, sphere_levels_lossless=True,
-                           floor_masking='minimum', database_frame='flight_path', thrust_from='sphere')
+                           floor_masking='minimum', database_frame='flight_path', thrust_from='sphere',
+                           coverage_reach_deg=12.0)
 
 
 def test_any_sphere_type_passes_none(tmp_path):

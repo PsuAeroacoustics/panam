@@ -100,9 +100,13 @@ The main options:
 | `--recipe FILE.toml` | none | take settings from a [build recipe](#build-recipes); options given override it |
 | `--azimuth-reference` | `track` | `track` or `heading` (see [the heading frame](#the-heading-frame)) |
 | `--sphere-frame` | `level` | `level`, or `flight_path`: AAM's frame, pitched by the run's flight path angle, for spheres handed to AAM with a deck flown at AOA 0 ([THEORY §3.2](THEORY.md#32-directions)); the database builder reads either |
+| `--flight-path-angle-reference` | `effective` | the angle and axes a sphere is filed in: `effective`, or `geometric`, the track's angle in level axes ([below](#the-flight-path-angle-reference)) |
 | `--no-track-check`, `--min-height-above-array-ft` | check on, 10 ft | see [options](#options) |
 | `--tone-aware` | off | file each tone whole in the band of its own frequency |
 | `--tone-split` | off | also write each run's tonal and broadband parts (implies `--tone-aware`; see below) |
+| `--steady-tolerance NAME=VALUE` | 4 kt, 2 deg, 5 deg of roll, 1.5 deg/s, 2 s | a tolerance of the steady window: `speed_tolerance_knots`, `fpa_tolerance_deg`, `roll_tolerance_deg`, `turn_rate_tolerance_deg_s` or `max_gap_s`; repeatable |
+| `--max-undersampled-share SHARE` | 0.25 | refuse a sphere with more of its window than this far from any sample; `none` never ([below](#sample-coverage)) |
+| `--transient-rise-db DB` | 10 | leave out samples this far out of their microphone's line; `none` keeps them ([below](#sample-coverage)) |
 | `--node-statistics` | off | also write `N_SAMPLES` and `AMPLITUDE_STD` per cell ([file formats](file_formats.md#aam-sphere-netcdf-nc)) |
 | `--skip-existing` | off | keep a run whose outputs (sphere, NORAH2 file and parts when asked for) all exist |
 | `--skip-unchanged` | off | keep a run whose existing sphere has this build's settings hash and input signature |
@@ -252,6 +256,10 @@ spheres at one flight path angle whose speeds lie within KT of the slowest. The 
 condition's `source_sphere` names every run, and `panam_inputs` lists each merged set as
 `merged_spheres`.
 
+The conditions are at the flight path angle the spheres are filed at, effective or geometric, and
+the root says which ([below](#the-flight-path-angle-reference)); spheres of both kinds are refused
+together.
+
 The database is level. Each sphere is read in the frame its `sphere_frame` records; one in
 AAM's flight-path frame (an AAM or NASA/ART sphere, or one built with `--sphere-frame
 flight_path`) is pitched to level by its `FLIGHT_PATH_ANGLE`, and the rim it does not cover gets
@@ -361,10 +369,35 @@ point.
 
 ## Steady windows
 
-A flight run contributes its longest steady window (`steady_window`), and the sphere is
+A flight run contributes its longest steady window that the ground boards hear from enough
+directions (`steady_window`), and the sphere is
 labeled with the window's mean ground speed and mean flight path angle. The criteria and
 their defaults are in [THEORY §3.4](THEORY.md#34-steady-segments); the minimum duration,
-8 s by default, is set with `--min-steady-duration-s`. A hover uses its whole record.
+8 s by default, is set with `--min-steady-duration-s`. `--steady-tolerance NAME=VALUE`
+changes one of the others, for a run whose steady stretch over the array is a little too
+loose or too short. A hover uses its whole record.
+
+The boards are the run's microphone list, less those with no recording or no ambient
+recording. When the list cannot be read, the longest window is taken wherever it lies, with
+a warning.
+
+## Sample coverage
+
+The samples of a window that never passes over the array cover a small part of the sphere, and
+the gridding fills the rest from them. So:
+
+- A sphere with more than 25 percent of |phi| <= 60, theta 30 to 150 farther than 30 deg from any
+  sample is refused with `SphereUndersampled`, and `build_all` records it as that run's failure.
+  `--max-undersampled-share` changes the limit, and `none` turns the refusal off. A hover is
+  never refused: the boards hear it only near the horizon.
+- Every sphere stores `SAMPLE_DISTANCE`, from which the database takes its `coverage`
+  ([file formats](file_formats.md#how-a-bins-state-travels)).
+- Samples that stand 10 dB out of their microphone's line across the spectrum are left out
+  before the gridding: steps and knocks on a channel. `--transient-rise-db` changes the
+  limit; `none` keeps them.
+- The manifest's `undersampled_share`, `transient_samples` and `isolated_cells` (cells of the
+  finished sphere more than 10 dBA over the median of their neighbors) say how each sphere fared.
+  Look at a sphere with an isolated cell before using it.
 
 ## Track sanity check
 
@@ -380,6 +413,8 @@ records it as that run's failure, with the reason.
 | height above the ground under the aircraft | at least 10 ft (`min_height_above_array_ft`) | the depropagation geometry needs the aircraft above the microphones; lower is below what a parked aircraft's tracking reads |
 | `\|alt - ref_elips_ft - z\|` | at most 10 ft, and finite | z has to be the height the frame says |
 | position finite | | |
+| roll in the window | at most 15 deg | the window is steady to 5 deg but for gaps of up to 2 s; more is a turn, or a noisy track. Not for a hover |
+| height against the other descents, or climbs, at the card's flight path angle | within 300 ft of their median over the last 3,000 ft | they aim at one point, so a pass far above or below them was mistracked, or not flown as carded. Needs three others |
 
 The ground under each sample is the height of the ground board nearest it in plan, so the
 check follows a sloping array: Eglin's boards span 25 ft. When the microphone list cannot
@@ -395,10 +430,15 @@ build.
 | --- | --- | --- |
 | deceleration inside the window | d\|v_h\|/dt below -3 ft/s^2 (1.8 kt/s), 1 s running mean | the window holds a speed change |
 | the window ends at a decelerating level-off | within 3 s after the window, deceleration beyond 2.5 ft/s^2 and a flight path angle more than 1.5 deg above the window's mean | the condition was left in a flare or pull-up right after the window |
+| height against the other passes at the card's flight path angle | more than 100 ft from their median | as the refusal above, but near enough to be flying |
 | window away from the card | mean flight path angle more than 2 deg from the card's `fpa` | the window was not flown at the card's condition; the sphere is labeled with the window's own condition either way |
+| acceleration through the window | effective flight path angle more than 2 deg from the mean one ([THEORY 3.4](THEORY.md#34-steady-segments)) | the rotor worked at another condition than the sphere is filed at: 1.1 ft/s^2 (0.7 kt/s) is enough |
+| flight path angle drifting | more than 4 deg end to end, by a fitted line | the sphere mixes conditions; mostly windows accepted with widened tolerances |
 
-Deceleration is not refused, because `steady_window` holds the speed within 4 kt of the
-window's median, which bounds any sustained deceleration inside it. The level-off flag
+Acceleration is not refused, because `steady_window` holds the speed within 4 kt of the
+window's median, which bounds any sustained acceleration inside it. The bound is loose for a
+short window: 8 kt over 8 s would turn the effective angle by 3 deg. To leave a flagged sphere
+out of a database, `--exclude` it, or pass `--skip-flagged`, which drops every flagged run. The level-off flag
 describes what follows the window; the sphere holds only the window's emission points.
 Hovers take no flags: their window is the whole record, and their flight path angle is the
 direction of their drift.
@@ -417,7 +457,8 @@ direction of their drift.
   `z`, or the altitude test refuses the run. A caller that accepts the altitude as it is
   passes `track_check=False`.
 
-The manifest gains `track_flags` (or `not checked`) and `min_height_above_array_ft`.
+The manifest gains `track_flags` (or `not checked`), `min_height_above_array_ft` and
+`effective_path_angle_deg`.
 
 ## Per-run metadata
 
@@ -499,6 +540,32 @@ The root writer every database shares (`_write_database_root`) writes the attrib
 refuses to write a database without one. A NORAH2 import
 ([`norah2_import.md`](norah2_import.md)) therefore carries it too, as `track`.
 
+## The flight path angle reference
+
+A steady window may still gain or lose a few knots, and at 1 kt/s that tilts the force on the rotor
+by 3°. NICEOPS looks a flown state up at its effective flight path angle, in axes tilted with that
+force, so a sphere has to be filed the same way.
+`build_sphere(flight_path_angle_reference=...)` and `--flight-path-angle-reference` choose:
+
+- `effective` (the default): the samples are filed in axes tilted by the window's mean
+  acceleration, and the condition is the effective flight path angle
+  ([THEORY §3.2 and §3.4](THEORY.md#32-directions)). The file keeps the geometric angle in
+  `FLIGHT_PATH_ANGLE` and adds `EFFECTIVE_FLIGHT_PATH_ANGLE`. Speeding up raises the effective angle
+  above the geometric one, and slowing lowers it.
+- `geometric`: level axes and the track's angle, as every sphere built before the option existed.
+  Such a build is the same to the bit as before it, and its files say nothing.
+
+`build_empirical_database` follows its spheres and always writes the root attribute
+`flight_path_angle_reference`. A hover does not accelerate, so it goes with either.
+
+AAM and NORAH2 read a sphere at its geometric angle. `--norah2-directory` writes geometric `.hem`
+files from either build. For AAM, build with `--flight-path-angle-reference geometric`:
+`--sphere-frame flight_path` implies it, and `tools/aam_sphere_set.py` and
+`tools/sphere_to_norah2.py` refuse a sphere filed at the effective angle.
+
+The manifest's `flight_path_angle_deg` and `effective_path_angle_deg` give both angles of every run,
+and the track check flags one where they differ by more than 2°.
+
 ## The 2017 release settings
 
 The 2017 release is the B407 database built for the NICEOPS validation study. It was built
@@ -521,6 +588,7 @@ line's default added where it differs.
 | output sphere grid | PHI every 10°, THETA every 5°, 31 bands 10 Hz-10 kHz | the legacy sphere's grid (`reference_directory`) |
 | track check (`track_check`) | on | not applied: the shipped database predates the check, and B407 285236, which the check refuses, is one of its spheres |
 | azimuth frame (`azimuth_reference`) | `track` | `track` |
+| flight path angle (`flight_path_angle_reference`) | `effective` | `geometric`: the release predates the other |
 | load factors (`load_factors`) | 0.7, 1.1, 1.5, 1.9, 2.3 | 0, 1, 1.1, 1.2, 1.5, 2, 3 and 5 (`ambient_gated`, without spectra; `ambient_gated_spectral`, with), or None (`fixed_load_factor`) |
 | extended flight path angles (`extended_flight_path_angles`) | none (the hover is written at -12°, 0° and +12°) | -24° and +35° |
 | hover source (`hover_source`) | the slowest sphere within 2° of level flight, as built (received frequencies) | that run rebuilt with `build_sphere(remove_doppler=True)` |
@@ -641,5 +709,5 @@ The code is in `panam/build_recipe.py` (`load_recipe`), `panam/noise_abatement_2
 `frame_bearing_deg`, `ground_microphone_positions`, `read_winds`, `select_from_manifest`), `panam/database.py` (`build_empirical_database`,
 `read_vehicle_data`) and `panam/sphere_io.py` (`write_aam_hemisphere_netcdf`). The tests are
 `tests/test_noise_abatement_2017.py`, `tests/test_track_check.py`,
-`tests/test_run_metadata.py`, `tests/test_azimuth_reference.py`,
+`tests/test_run_metadata.py`, `tests/test_azimuth_reference.py`, `tests/test_effective_path_angle.py`,
 `tests/test_build_empirical_database_cli.py` and `tests/test_build_recipe.py`.

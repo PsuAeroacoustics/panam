@@ -95,6 +95,44 @@ against its x, over every track of the six aircraft, beside each layout's `true_
 The 10 ft limit on `|alt - ref_elips_ft - z|`: the largest departure in any steady window of
 the six aircraft is 3.5 ft.
 
+**Which steady stretch.** The build took a run's longest steady stretch wherever it lay until
+2026-12-29. On 1 to 6 runs of each aircraft that was the run-in, 6,000 to 12,000 ft out, and the
+sphere was extrapolated from a few shallow directions ahead; four of them were 3 to 5.5 dB rms off
+a repeat of their condition, and 1 to 2 dB rebuilt from the stretch over the array. The share of
+the window that would be extrapolated, computed from the track and the boards alone, agrees with
+the share of the samples the sphere is gridded from (49 against 48 percent on R66 237713). It has
+to count the boards with an ambient recording only: Eglin's R44 and R66 ambient runs lack the
+first boards, 3,700 ft and more ahead of the origin. A stretch being nearer the origin is no
+measure of it: the arrays are some 6,000 ft long, and 95 runs have a nearer stretch than one the
+boards hear all round.
+
+**Failed tracks.** The EC130B4's 298264, 298265 and 298268 (day 298, tracked by a separate GPS
+puck) read 872, 1285 and 505 ft above the other descents at their angles, and the roll of 298265
+and 298268 reads up to 63 and 85 deg. Correlating the boards' envelopes puts 298264 at about half
+its tracked height, and finds the other two nowhere near theirs. Of 19 other flights that day it
+puts 16 at the tracked height at one place along the track or more, and fits the other three
+nowhere.
+
+**Distance to the nearest sample.** Repeat spheres of five aircraft (336 pairs on one card and
+layout, within 5 kt and 1 deg, 100 to 2000 Hz), rms difference of a cell's band level by the
+farther of the two distances to a sample:
+
+| distance, deg | 0-5 | 5-10 | 10-15 | 15-20 | 20-25 | 25-30 | 30-40 | 40-60 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| rms, dB | 1.9 | 2.3 | 3.0 | 3.4 | 4.4 | 4.1 | 4.6 | 5.6 |
+
+**Transients.** 10 dB across the spectrum flags four samples of B407 285232 (card D26), seven of
+285247 (D9), four, now eight with their neighbors, of B206L3 277113 (D24, two knocks a second
+apart), and a few of AS350B3 291267 and B206L3 277120. It leaves single cells at the rim whose
+highest bands rise steadily with the board and absorption corrections; those are no knocks, and
+`isolated_cells` counts them.
+
+**Ray tubes without limit.** The 2019 S-76D's passes, flown in strong shear, had samples 10 to 37 dB
+too loud at the ends of the microphones' lines, in every band and with nothing in the recordings.
+They are rays whose tubes spread without limit where the profile's gradient changes; 0.15 percent
+of the S-76D's pairs and 0.04 percent of the R44's lie beyond the 10 dB `MAX_DEFOCUSING_DB` now
+allows, all within 20 deg of the horizon.
+
 ## Why the per-run metadata is recorded and not used
 
 The flight condition a sphere is labeled with is ground-referenced and its C_T nominal:

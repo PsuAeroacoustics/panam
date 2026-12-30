@@ -7,7 +7,9 @@ files, ``.nod``, NORAH2) has phi 0 below, positive to starboard, and theta 0 at
 the nose; UMAPR (hemisphere dicts) has azimuth 180 ahead, 90 starboard, and
 elevation positive below the horizon.  :func:`art2umapr` and :func:`norah2umapr`
 convert.  ART spheres are filed in one of :data:`SPHERE_FRAMES`, and
-:func:`pitch_art_directions` turns directions between them.  :func:`lambert_ea` and :func:`lambert_lon` place directions on the Lambert
+:func:`pitch_art_directions` turns directions between them; :func:`tilt_directions`
+turns level UMAPR directions into axes whose vertical follows the force on the rotor.
+:func:`lambert_ea` and :func:`lambert_lon` place directions on the Lambert
 equal-area page, and :func:`geodist` is the great-circle arc between two directions.
 :func:`finite_difference_velocity` differentiates a sampled track.
 Lengths are in the caller's units, speeds in those units per second.  hemigen and
@@ -160,6 +162,51 @@ def pitch_art_directions(phi_deg, theta_deg, pitch_deg):
     level_down = -np.sin(pitch) * forward + np.cos(pitch) * down
     return (np.degrees(np.arctan2(starboard, level_down)),
             np.degrees(np.arccos(np.clip(level_forward, -1.0, 1.0))))
+
+
+def tilt_directions(azimuth_deg, elevation_deg, normal, velocity, nose=None):
+    """Level UMAPR directions seen in axes whose upward axis is ``normal`` instead of the vertical.
+
+    The tilted axes are NICEOPS's: the unit ``normal`` n, up; the nose, the velocity (climb
+    included) less its component along n; and starboard, nose x n.  With a vertical normal they
+    are the level axes and the angles come back to round-off.  With the force a rotor carries,
+    acceleration plus gravity's reaction, as the normal, they follow its tip-path plane
+    (``docs/THEORY.md`` section 3.2).
+
+    Args:
+        azimuth_deg, elevation_deg: (Nt, M) directions, deg, as :func:`hemigen` gives them:
+            azimuth 180 along the horizontal direction of ``nose`` (default: of ``velocity``),
+            90 starboard; elevation positive below the horizontal plane.
+        normal: (3,) or (Nt, 3) upward axis, any positive length, in the z-up frame of ``velocity``.
+        velocity: (Nt, 3) velocity, any speed units.
+        nose: optional (Nt, 3) heading, whose horizontal direction is used, climbing at the
+            velocity's angle.
+
+    Returns: (azimuth_deg, elevation_deg), (Nt, M), azimuth in [0, 360).  A direction above the
+    plane normal to n has a negative elevation.
+    """
+    velocity = np.asarray(velocity, dtype=float)
+    normal = np.broadcast_to(np.asarray(normal, dtype=float), velocity.shape)
+    along = velocity if nose is None else np.asarray(nose, dtype=float)
+    course = along[:, :2] / np.linalg.norm(along[:, :2], axis=1, keepdims=True)
+    climb = velocity[:, 2] / np.linalg.norm(velocity[:, :2], axis=1)
+    # Every vector in the level (forward, starboard, up) axes of its own time.
+    up = np.column_stack((np.sum(normal[:, :2] * course, axis=1),
+                          normal[:, 0] * course[:, 1] - normal[:, 1] * course[:, 0], normal[:, 2]))
+    up = up / np.linalg.norm(up, axis=1, keepdims=True)
+    forward = np.column_stack((np.ones(climb.size), np.zeros(climb.size), climb))
+    forward = forward - np.sum(forward * up, axis=1, keepdims=True) * up
+    forward = forward / np.linalg.norm(forward, axis=1, keepdims=True)
+    if not (np.isfinite(up).all() and np.isfinite(forward).all()):
+        raise ValueError('the tilted axes need a finite, nonzero normal and a horizontal velocity or nose')
+    # (forward, starboard, up) is left-handed, so nose x normal has the opposite order here.
+    starboard = np.cross(up, forward)
+    azimuth, elevation = np.radians(azimuth_deg), np.radians(elevation_deg)
+    direction = np.stack((-np.cos(elevation) * np.cos(azimuth), np.cos(elevation) * np.sin(azimuth),
+                          -np.sin(elevation)), axis=-1)
+    ahead, right, above = (np.einsum('tmk,tk->tm', direction, axis) for axis in (forward, starboard, up))
+    return (np.remainder(np.degrees(np.arctan2(right, -ahead)), 360.0),
+            np.degrees(np.arctan2(-above, np.hypot(ahead, right))))
 
 
 def art2umapr(phi, theta):

@@ -393,7 +393,7 @@ def test_the_release_recipe_parses_and_matches_the_settings_table():
         band_snr_gate_db=10.0, max_response_correction_db=15.0, max_absorption_correction_db=30.0,
         max_propagation_range_ft=2000.0, min_elevation_deg=2.0, point_stride=10, board_correction='plate_bem',
         third_octave_method='fft', tone_aware=True, azi_step=2.0, elv_step=2.0, track_check=False,
-        azimuth_reference='track', reference_directory='${b407_legacy_spheres}',
+        azimuth_reference='track', flight_path_angle_reference='geometric', reference_directory='${b407_legacy_spheres}',
         ray_profiles='${b407_ray_profiles}', interpolation=dict(kernel='shepard', aspect=5.0, shepard_floor=1.0))
     assert recipe.hover_source == dict(remove_doppler=True)
     assert recipe.database == dict(load_factors=[0.0, 1.0, 1.1, 1.2, 1.5, 2.0, 3.0, 5.0],
@@ -411,6 +411,7 @@ def test_the_release_recipe_parses_and_matches_the_settings_table():
         assert text in _release_row('interpolation'), key
     assert 'not applied' in _release_row('track_check')
     assert '`track`' in _release_row('azimuth_reference')
+    assert '`geometric`' in _release_row('flight_path_angle_reference')
     assert '0, 1, 1.1, 1.2, 1.5, 2, 3 and 5' in _release_row('load_factors')
     assert '-24° and +35°' in _release_row('extended_flight_path_angles')
     assert '`build_sphere(remove_doppler=True)`' in _release_row('hover_source')
