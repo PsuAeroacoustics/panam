@@ -747,3 +747,46 @@ def test_fitted_directivities_are_evaluated_on_the_grid_and_kept_as_provenance(t
         pt.fitted_pt_sphere('M1', phi, theta, {2: np.zeros(n - 1)}, degree=degree, shaft_rate=220.0, radius_m=1.0,
                             speed_kt=0.0, flight_path_angle_deg=0.0, center_m=(0, 0, 0), rotor_radius_m=0.3,
                             air_density=1.2, sound_speed_mps=340.0)
+
+
+def test_a_body_frame_source_says_so_and_the_default_writes_nothing(tmp_path):
+    """frame='body' is written on each source (NICEOPS turns it by the attitude); the default leaves no attribute;
+    mixed frames for one source are refused, and validate_nod's T6 catches them in a file."""
+    phi, theta = np.arange(-180.0, 180.0, 30.0), np.arange(0.0, 180.1, 30.0)
+    coefficients = np.array([0.0, 0.0, 1.0, 0.5j])
+
+    def source(tag, speed_kt=0.0, **kwargs):
+        return pt.fitted_pt_sphere(tag, phi, theta, {2: coefficients}, degree=1, shaft_rate=220.0, radius_m=1.0,
+                                   speed_kt=speed_kt, flight_path_angle_deg=0.0, center_m=(0.0, 0.8, 0.0),
+                                   rotor_radius_m=0.3556, air_density=1.15, sound_speed_mps=338.0, **kwargs)
+
+    def write(spheres, name):
+        path = tmp_path / name
+        pt.write_pt_database(spheres, path, weight_newtons=160.0, sync_groups=None, condition_axes='multirotor',
+                             rotor_count=6, hover_thrust_coefficient=0.009, speed_reference='ground')
+        return path
+
+    body = write([source('M1', frame='body'), source('M1', 10.0, frame='body')], 'body.nod')
+    level = write([source('M1'), source('M1', 10.0)], 'level.nod')
+    assert nd.validate_nod(body) == [] and nd.validate_nod(level) == []
+    # Body axes are format 3, which a NICEOPS that would ignore the attribute refuses; the rest stay at 2.
+    for path, version in ((body, 3), (level, 2)):
+        with Dataset(str(path), 'a') as d:
+            assert int(d['database_version'][...]) == version
+            d['database_version'][:] = 5 - version
+        assert [v for v in nd.validate_nod(path) if 'T4' in str(v)]
+        with Dataset(str(path), 'a') as d:
+            d['database_version'][:] = version
+    with Dataset(str(body)) as d:
+        for name in ('sphere0', 'sphere1'):
+            assert d.groups[name].groups['M1'].frame == 'body'
+            assert 'body frame' in d.groups[name].groups['M1']['center'].description
+    with Dataset(str(level)) as d:
+        assert 'frame' not in d.groups['sphere0'].groups['M1'].ncattrs()
+    with pytest.raises(ValueError, match='keeps its axes'):
+        write([source('M1', frame='body'), source('M1', 10.0)], 'mixed.nod')
+    with pytest.raises(ValueError, match='frame must be'):
+        source('M1', frame='wind')
+    with Dataset(str(body), 'a') as d:
+        d.groups['sphere1'].groups['M1'].frame = 'sphere'
+    assert [v for v in nd.validate_nod(body) if 'T6' in str(v)]

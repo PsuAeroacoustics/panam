@@ -339,6 +339,8 @@ constants.
 
 - 2: a database with pure-tone sources (`pt_database.PT_DATABASE_FORMAT_VERSION`; below).
   One without them stays at 1.
+- 3: one with a source in body axes (`pt_database.PT_BODY_FORMAT_VERSION`; `frame = "body"`,
+  below). One whose sources are all in the sphere frame stays at 2.
 
 Adding names leaves the version at 1. Bump it when the on-disk meaning of existing data
 changes, together with a matching change in NICEOPS.
@@ -351,8 +353,8 @@ every tone at every arrival, with its phase.
 
 Root, beside the format 1 fields:
 
-- `database_version` 2; `sources`, the rotors' tags, comma separated; `main_rotor_source`, the
-  tag whose rotor sets the advance ratio, C_T and `rotor_scale`.
+- `database_version` 2 (3 with a source in body axes); `sources`, the rotors' tags, comma
+  separated; `main_rotor_source`, the tag whose rotor sets the advance ratio, C_T and `rotor_scale`.
 - `sphere_frame = flight_path`: the spheres are not pitched to level, which would re-interpolate
   the phase.
 - `sphere_levels_lossless = 1`: PSU-WOPWOP applies no absorption, so NICEOPS absorbs from the hub.
@@ -436,7 +438,15 @@ the coefficients are kept beside it as provenance:
   Pa^2: the mean-square peak pressure, piecewise linear in the polar angle from the down axis
   between `knots_deg`.
 
-NICEOPS reads the grids only.
+NICEOPS reads a phased tone from the coefficients where they are stored, and otherwise from the grid;
+versions before stored directivities read the grid only.
+
+A fit in the airframe's axes (directions from the logged attitude rather than the flight path) is
+passed `frame='body'`, and its sources carry the attribute `frame = "body"`: the grid, the
+coefficients and `center` are then in the airframe's axes, and NICEOPS turns them with the attitude
+given to `--attitude`. Without the attribute a source is in the sphere frame. Such a database has
+`database_version` 3, which a NICEOPS without body axes refuses: it would ignore the attribute and
+read the source as level.
 
 #### Multirotor conditions
 
@@ -519,11 +529,13 @@ A database listing `sources` (format 2) also keeps the T rules:
 22. **T2.** Every condition holds exactly the sources the root lists.
 23. **T3.** Every source declares `phase_reference` (`rotor_azimuth`, `relative` or `none`),
     and has a finite `phase` wherever its `amplitude` is finite (unless `none`).
-24. **T4.** `database_version` is 2, `band_content` is `broadband` or `total`, and
+24. **T4.** `database_version` is 2, or 3 where a source is in body axes and only there;
+    `band_content` is `broadband` or `total`, and
     `tone_phase_across_conditions`, where given, is `shared` or `independent`.
 25. **T5.** `amplitude` and `phase` are over (`PHI`, `THETA`, `tone`), on the condition's grid.
+26. **T6.** A source's `frame`, where given, is `sphere` or `body`, the same at every condition.
 
-C1 then allows `database_version` up to 2.
+C1 then allows `database_version` up to 3.
 
 A database with `condition_axes` also keeps the M rules:
 

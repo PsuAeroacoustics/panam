@@ -127,7 +127,8 @@ examples tables list them.
   README's tools table.
 - File contracts (sphere netCDF, `.nod`, `vehicle.cfg`): `docs/file_formats.md`.
   A `.nod` change that NICEOPS must know about bumps
-  `DATABASE_FORMAT_VERSION` and needs a matching NICEOPS change.
+  `DATABASE_FORMAT_VERSION` (or `pt_database`'s, for a database with pure-tone
+  sources) and needs a matching NICEOPS change.
 
 ## Tests and results
 
